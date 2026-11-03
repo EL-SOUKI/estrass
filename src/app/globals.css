@@ -1,0 +1,105 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f7f8f6;
+  --foreground: #252b29;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+button, a { -webkit-tap-highlight-color: transparent; }
+a:focus-visible, button:focus-visible { outline: 3px solid #26a17b; outline-offset: 4px; }
+.skip-link { position: fixed; top: 12px; left: 12px; z-index: 50; transform: translateY(-160%); border-radius: 8px; background: white; padding: 12px 20px; color: #124d3e; }
+.skip-link:focus { transform: translateY(0); }
+.dashboard-shell { display: grid; grid-template-columns: 252px minmax(0, 1fr); min-height: 100vh; }
+.sidebar { position: sticky; top: 0; display: flex; height: 100vh; flex-direction: column; background: #123e34; color: #fff; padding: 34px 20px 20px; }
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 12px; }
+.brand-mark { display: flex; height: 44px; width: 42px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: 12px; background: #c6e8bb; color: #123e34; font-size: 36px; font-weight: 700; line-height: 1; padding-bottom: 8px; }
+.nav-caption { margin: 48px 12px 16px; color: #b4cbc3; font-size: 9px; font-weight: 600; letter-spacing: .16em; }
+.nav-list { display: grid; gap: 7px; }
+.nav-item { display: flex; width: 100%; min-height: 48px; align-items: center; gap: 12px; border-radius: 9px; padding: 12px; text-align: left; font-size: 13px; color: #cadbd5; }
+.nav-item svg { flex-shrink: 0; }
+.nav-item:disabled { cursor: not-allowed; }
+.nav-active { background: #2b5448; color: #fff; font-weight: 600; }
+.soon-badge { display: inline-block; flex-shrink: 0; border: 1px solid currentColor; border-radius: 5px; padding: 2px 6px; font-size: 9px; font-weight: 500; line-height: 1.5; white-space: nowrap; }
+.nav-item .soon-badge { margin-left: auto; color: #b9d0c6; font-size: 8px; }
+.sidebar-note { margin: auto 12px 30px; padding-top: 48px; color: #c7ddd2; }
+.sidebar-note p { margin-top: 14px; max-width: 155px; font-size: 18px; font-weight: 500; line-height: 1.5; }
+.sidebar-note span { display: block; margin-top: 8px; font-size: 11px; color: #afc8bc; }
+.sidebar-footer { display: flex; align-items: center; gap: 8px; border-top: 1px solid #ffffff20; padding: 20px 12px 0; font-size: 10px; color: #b4cbc3; }
+.status-dot { display: inline-block; width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: #6ca783; }
+.topbar { display: flex; min-height: 80px; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid #e5e8e3; background: #fff; padding: 18px 40px; }
+.demo-pill { display: inline-flex; align-items: center; gap: 7px; border: 1px solid #dce8dd; border-radius: 100px; background: #f3f8f2; padding: 6px 10px; color: #3f624a; font-size: 10px; font-weight: 500; }
+.main-content { max-width: 1510px; margin: 0 auto; padding: 38px 40px 24px; }
+.eyebrow { font-size: 9px; font-weight: 600; letter-spacing: .16em; color: #517360; }
+.summary-card, .panel { border: 1px solid #e4e7e1; border-radius: 14px; background: #fff; box-shadow: 0 2px 3px #18362902; }
+.summary-card { padding: 20px; }
+.panel-heading { display: flex; min-height: 68px; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid #f0f1ed; padding: 18px 24px; }
+.panel-heading h2 { font-size: 14px; font-weight: 600; }
+.empty-state { padding: 36px 20px; text-align: center; }
+.empty-illustration { position: relative; display: flex; width: 100px; height: 100px; align-items: center; justify-content: center; margin: 0 auto; border-radius: 50%; background: #edf4ed; color: #49795a; }
+.illustration-orbit { position: absolute; inset: -7px; border: 1px dashed #d7e4d5; border-radius: 50%; }
+.illustration-spark { position: absolute; top: 2px; right: -1px; background: #fff; color: #6a8f58; font-size: 24px; }
+.tutor-card { display: flex; align-items: center; gap: 20px; border-radius: 14px; padding: 25px 28px; background: #174c3e; color: #fff; }
+.tutor-card .soon-badge { color: #c9e6b8; }
+
+@media (min-width: 1600px) { .main-content { padding-top: 50px; } }
+@media (max-width: 1100px) and (min-width: 768px) { .dashboard-shell { grid-template-columns: 224px minmax(0, 1fr); } .sidebar { padding-inline: 12px; } .main-content, .topbar { padding-inline: 24px; } }
+@media (max-width: 767px) {
+  .dashboard-shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; height: auto; padding: 20px 16px 16px; }
+  .brand { padding: 0; }
+  .nav-caption { margin: 24px 0 12px; }
+  .nav-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .nav-item { min-height: 46px; gap: 8px; padding: 10px 8px; font-size: 12px; }
+  .nav-item svg { width: 18px; height: 18px; }
+  .sidebar-note, .sidebar-footer { display: none; }
+  .topbar { min-height: 68px; padding: 16px 20px; }
+  .main-content { padding: 28px 20px 24px; }
+  .tutor-card { align-items: flex-start; gap: 14px; padding: 22px 20px; }
+}
+@media (max-width: 359px) { .nav-item { flex-wrap: wrap; } .nav-item .soon-badge { margin-left: 26px; } }
+
+/* Calendário de estudos */
+.calendar-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(250px, 1fr); gap: 24px; }
+.calendar-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 20px; border-bottom: 1px solid #e4e7e1; }
+.calendar-control { min-height: 44px; border: 1px solid #cbd5cb; border-radius: 8px; background: white; padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }
+.calendar-control:hover:not(:disabled) { background: #edf4ed; }
+.calendar-control:disabled { color: #78716c; background: #f5f5f4; cursor: not-allowed; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; padding: 12px 16px 0; }
+.calendar-weekday { padding: 8px 0; text-align: center; font-size: 11px; font-weight: 600; color: #57534e; }
+.calendar-weekday abbr { text-decoration: none; }
+.calendar-days { padding-top: 0; }
+.calendar-day { display: flex; min-width: 0; min-height: 82px; flex-direction: column; align-items: center; gap: 8px; border: 1px solid #e4e7e1; border-radius: 8px; padding: 8px 2px; font-size: 13px; cursor: pointer; }
+.calendar-day > span:first-child { display: flex; width: 28px; height: 28px; align-items: center; justify-content: center; }
+.calendar-day:hover { box-shadow: inset 0 0 0 1px #517360; }
+.calendar-day[aria-pressed="true"] { outline: 2px solid #174c3e; outline-offset: -2px; }
+.calendar-day:focus-visible { outline: 3px solid #174c3e; outline-offset: 2px; }
+.calendar-today { border-radius: 50%; background: #123e34; color: white; font-weight: 700; }
+.calendar-day-status { display: flex; max-width: 100%; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3px; font-size: 10px; font-weight: 600; }
+.calendar-status-name { min-width: 0; overflow-wrap: anywhere; }
+.status-estudou { background: #e6f3e9; color: #185332; }
+.status-procrastinou { background: #fff1db; color: #784006; }
+.status-descansou { background: #eaf0ff; color: #304d85; }
+.calendar-legend { display: flex; flex-wrap: wrap; gap: 8px; padding: 20px 16px 12px; }
+.calendar-legend li { border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+.calendar-choice { display: flex; align-items: center; gap: 10px; min-height: 44px; border: 1px solid transparent; border-radius: 8px; padding: 12px; text-align: left; font-size: 14px; cursor: pointer; }
+.calendar-choice[aria-pressed="true"] { border-color: currentColor; font-weight: 700; }
+@media (max-width: 1200px) { .calendar-layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 600px) {
+  .calendar-grid { gap: 4px; padding-inline: 8px; }
+  .calendar-day { min-height: 68px; }
+  .calendar-status-name { display: none; }
+  .calendar-toolbar { padding: 16px; }
+}
