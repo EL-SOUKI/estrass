@@ -1,0 +1,143 @@
+export const BLOCK_MS = 300_000;
+export const CONFIRMATION_MS = 60_000;
+export const MAX_INTERRUPTION_MS = 30_000;
+
+export type Clock = () => number;
+export type SessionStatus = "idle" | "active" | "paused" | "confirming" | "ended";
+export interface FocusBlock {
+  readonly id: number;
+  readonly date: string;
+  readonly completedAt: number;
+  readonly deadline: number;
+  readonly confirmedAt: number | null;
+}
+export interface FocusSession {
+  readonly status: SessionStatus;
+  readonly timeZone: string;
+  readonly date: string;
+  readonly lastObservedAt: number;
+  readonly activeMs: number;
+  readonly partialMs: number;
+  readonly blocks: readonly FocusBlock[];
+}
+export type FocusAction =
+  | { type: "start" | "tick" | "pause" | "resume" | "end" | "visibility-lost" }
+  | { type: "confirm"; blockId: number };
+
+function readClock(clock: Clock): number {
+  const now = clock();
+  if (!Number.isFinite(now) || Math.abs(now) > 8.64e15) {
+    throw new RangeError("Relógio inválido");
+  }
+  return now;
+}
+
+function dateAt(now: number, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+}
+
+/** Sem timers, DOM, persistência ou calendário manual. O fuso fica fixo na sessão. */
+export function createFocusSession(
+  clock: Clock,
+  timeZone = "America/Sao_Paulo",
+): FocusSession {
+  const now = readClock(clock);
+  return {
+    status: "idle", timeZone, date: dateAt(now, timeZone),
+    lastObservedAt: now, activeMs: 0, partialMs: 0, blocks: [],
+  };
+}
+
+/**
+ * A interface deve enviar tick enquanto visível, em intervalos <= 30s.
+ * Lacunas maiores e regressões do relógio suspendem sem creditar a lacuna.
+ * A confirmação é inclusiva no limite de 60s e não retoma automaticamente.
+ * Na virada do dia, descarta-se o parcial e exige-se retomada explícita.
+ * activeMs inclui blocos não confirmados; somente blocks confirmados são evidência.
+ */
+export function transitionFocusSession(
+  previous: FocusSession,
+  action: FocusAction,
+  clock: Clock,
+): FocusSession {
+  if (previous.status === "ended") return previous;
+  const now = readClock(clock);
+  const elapsed = now - previous.lastObservedAt;
+  const date = dateAt(now, previous.timeZone);
+  let state: FocusSession = { ...previous, lastObservedAt: now };
+  const dateChanged = date !== previous.date;
+  const clockReversed = elapsed < 0;
+
+  if (dateChanged || clockReversed) {
+    state = {
+      ...state, date, partialMs: dateChanged ? 0 : previous.partialMs,
+      status: previous.status === "idle" ? "idle" : "paused",
+    };
+  } else if (state.status === "active") {
+    if (elapsed > MAX_INTERRUPTION_MS) {
+      state = { ...state, status: "paused" };
+    } else {
+      const credited = Math.min(elapsed, BLOCK_MS - state.partialMs);
+      state = { ...state, activeMs: state.activeMs + credited, partialMs: state.partialMs + credited };
+      if (state.partialMs === BLOCK_MS) {
+        const completedAt = previous.lastObservedAt + credited;
+        state = {
+          ...state, status: "confirming", partialMs: 0,
+          blocks: [...state.blocks, {
+            id: state.blocks.length + 1, date, completedAt,
+            deadline: completedAt + CONFIRMATION_MS, confirmedAt: null,
+          }],
+        };
+      }
+    }
+  }
+
+  const pending = state.blocks.at(-1);
+  if (state.status === "confirming" && pending && now > pending.deadline) {
+    state = { ...state, status: "paused" };
+  }
+
+  switch (action.type) {
+    case "start":
+      if (state.status === "idle") state = { ...state, status: "active" };
+      break;
+    case "resume":
+      // Uma detecção de interrupção/data exige outra ação para retomar.
+      if (previous.status === "paused" && state.status === "paused" && !dateChanged && !clockReversed) {
+        state = { ...state, status: "active" };
+      }
+      break;
+    case "pause":
+    case "visibility-lost":
+      if (state.status === "active") state = { ...state, status: "paused" };
+      break;
+    case "confirm":
+      if (state.status === "confirming" && pending?.id === action.blockId && pending.confirmedAt === null) {
+        state = {
+          ...state, status: "paused",
+          blocks: state.blocks.map(block => block.id === action.blockId ? { ...block, confirmedAt: now } : block),
+        };
+      }
+      break;
+    case "end":
+      state = { ...state, status: "ended" };
+      break;
+  }
+  return state;
+}
+
+/** Preparação para validação diária; não declara um dia validado nem mistura sessões. */
+export function getDailyFocusResults(session: FocusSession): {
+  date: string; confirmedBlocks: number; confirmedSeconds: number; meetsTwoBlockRequirement: boolean;
+}[] {
+  const counts = new Map<string, number>();
+  for (const block of session.blocks) {
+    if (block.confirmedAt !== null) counts.set(block.date, (counts.get(block.date) ?? 0) + 1);
+  }
+  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([date, confirmedBlocks]) => ({
+    date, confirmedBlocks, confirmedSeconds: confirmedBlocks * 300,
+    meetsTwoBlockRequirement: confirmedBlocks >= 2,
+  }));
+}

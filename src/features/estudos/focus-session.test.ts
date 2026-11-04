@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { FocusAction, FocusSession } from "./focus-session";
+
+const modulePath = "./focus-session.ts";
+const { createFocusSession, transitionFocusSession, getDailyFocusResults }:
+  typeof import("./focus-session") = await import(modulePath);
+
+function setup(start = "2026-11-04T12:00:00Z", timeZone = "America/Sao_Paulo") {
+  let now = Date.parse(start);
+  const clock = () => now;
+  let state = createFocusSession(clock, timeZone);
+  return {
+    get state() { return state; },
+    advance(ms: number) { now += ms; },
+    act(action: FocusAction) { state = transitionFocusSession(state, action, clock); return state; },
+    block() {
+      for (let i = 0; i < 10; i++) {
+        now += 30_000;
+        state = transitionFocusSession(state, { type: "tick" }, clock);
+      }
+    },
+  };
+}
+
+test("iniciar, pausar, retomar e encerrar contam apenas atividade", () => {
+  const s = setup();
+  s.advance(100_000);
+  s.act({ type: "start" });
+  s.advance(20_000);
+  s.act({ type: "pause" });
+  s.advance(500_000);
+  s.act({ type: "resume" });
+  s.advance(10_000);
+  s.act({ type: "end" });
+  assert.equal(s.state.activeMs, 30_000);
+  assert.equal(s.state.status, "ended");
+  const ended = s.state;
+  for (const type of ["start", "resume", "tick", "pause"] as const) s.act({ type });
+  assert.strictEqual(s.state, ended);
+});
+
+test("dois blocos confirmados preparam o resultado diário sem calendário", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.block();
+  assert.equal(s.state.status, "confirming");
+  assert.deepEqual(getDailyFocusResults(s.state), []);
+  s.advance(45_000);
+  s.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.state.activeMs, 300_000);
+  assert.equal(getDailyFocusResults(s.state)[0].meetsTwoBlockRequirement, false);
+  s.act({ type: "resume" });
+  s.block();
+  s.act({ type: "confirm", blockId: 2 });
+  assert.equal(s.state.activeMs, 600_000);
+  assert.deepEqual(getDailyFocusResults(s.state), [{
+    date: "2026-11-04", confirmedBlocks: 2, confirmedSeconds: 600, meetsTwoBlockRequirement: true,
+  }]);
+});
+
+test("confirmação aceita exatamente 60s e rejeita após o prazo", () => {
+  for (const delay of [59_999, 60_000, 60_001]) {
+    const s = setup();
+    s.act({ type: "start" });
+    s.block();
+    s.advance(delay);
+    s.act({ type: "confirm", blockId: 1 });
+    assert.equal(getDailyFocusResults(s.state).length, delay <= 60_000 ? 1 : 0);
+    assert.equal(s.state.activeMs, 300_000);
+    assert.equal(s.state.status, "paused");
+  }
+});
+
+test("confirmação bloqueia contagem, retomada e confirmação errada ou duplicada", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.block();
+  s.advance(10_000);
+  s.act({ type: "resume" });
+  s.act({ type: "confirm", blockId: 42 });
+  s.act({ type: "pause" });
+  assert.equal(s.state.status, "confirming");
+  s.act({ type: "confirm", blockId: 1 });
+  const confirmedAt = s.state.blocks[0].confirmedAt;
+  s.advance(1_000);
+  s.act({ type: "confirm", blockId: 1 });
+  s.act({ type: "resume" });
+  s.block();
+  s.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.state.status, "confirming");
+  assert.equal(s.state.blocks[0].confirmedAt, confirmedAt);
+  assert.equal(getDailyFocusResults(s.state)[0].confirmedBlocks, 1);
+});
+
+test("bloco expirado não impede novo bloco nem ganha evidência tardia", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.block();
+  s.advance(60_001);
+  s.act({ type: "tick" });
+  s.act({ type: "resume" });
+  s.block();
+  s.act({ type: "confirm", blockId: 2 });
+  assert.equal(s.state.blocks[0].confirmedAt, null);
+  assert.equal(getDailyFocusResults(s.state)[0].confirmedBlocks, 1);
+});
+
+test("lacuna superior a 30s suspende e descarta somente o intervalo incerto", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.advance(30_000);
+  s.act({ type: "tick" });
+  s.advance(30_001);
+  s.act({ type: "resume" });
+  assert.equal(s.state.status, "paused");
+  assert.equal(s.state.partialMs, 30_000);
+  s.advance(500_000);
+  s.act({ type: "resume" });
+  s.advance(1_000);
+  s.act({ type: "tick" });
+  assert.equal(s.state.activeMs, 31_000);
+});
+
+test("perda de visibilidade pausa imediatamente e preserva o parcial", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.advance(5_000);
+  s.act({ type: "visibility-lost" });
+  assert.equal(s.state.status, "paused");
+  s.advance(20_000);
+  s.act({ type: "tick" });
+  assert.equal(s.state.activeMs, 5_000);
+  assert.equal(s.state.partialMs, 5_000);
+});
+
+test("excedente do tick que conclui bloco não entra na contagem", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  for (let i = 0; i < 11; i++) { s.advance(27_000); s.act({ type: "tick" }); }
+  s.advance(20_000);
+  s.act({ type: "tick" });
+  assert.equal(s.state.activeMs, 300_000);
+  assert.equal(s.state.blocks[0].deadline - s.state.blocks[0].completedAt, 60_000);
+  assert.equal(s.state.blocks[0].completedAt, Date.parse("2026-11-04T12:05:00Z"));
+});
+
+test("virada do dia no fuso da sessão descarta parcial sem transferir crédito", () => {
+  for (const start of ["2026-12-01T02:59:40Z", "2027-01-01T02:59:40Z"]) {
+    const s = setup(start);
+    s.act({ type: "start" });
+    s.advance(10_000);
+    s.act({ type: "tick" });
+    const oldDate = s.state.date;
+    s.advance(20_000);
+    s.act({ type: "tick" });
+    assert.notEqual(s.state.date, oldDate);
+    assert.equal(s.state.status, "paused");
+    assert.equal(s.state.partialMs, 0);
+    assert.equal(s.state.activeMs, 10_000);
+    s.act({ type: "resume" });
+    s.block();
+    s.act({ type: "confirm", blockId: 1 });
+    assert.equal(getDailyFocusResults(s.state)[0].date, s.state.date);
+  }
+});
+
+test("blocos anteriores preservam data e confirmação pendente não cruza meia-noite", () => {
+  const s = setup("2026-11-05T02:49:50Z");
+  s.act({ type: "start" });
+  s.block();
+  s.act({ type: "confirm", blockId: 1 });
+  s.act({ type: "resume" });
+  s.block();
+  s.advance(10_000);
+  s.act({ type: "confirm", blockId: 2 });
+  assert.equal(s.state.blocks[1].confirmedAt, null);
+  assert.equal(getDailyFocusResults(s.state)[0].date, "2026-11-04");
+  assert.equal(getDailyFocusResults(s.state)[0].confirmedBlocks, 1);
+});
+
+test("relógio regressivo suspende sem subtrair tempo; valores inválidos são rejeitados", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.advance(10_000);
+  s.act({ type: "tick" });
+  s.advance(-1_000);
+  s.act({ type: "tick" });
+  assert.equal(s.state.status, "paused");
+  assert.equal(s.state.activeMs, 10_000);
+  for (const invalid of [NaN, Infinity, -Infinity, 9e15]) {
+    assert.throws(() => createFocusSession(() => invalid), RangeError);
+    assert.throws(() => transitionFocusSession(s.state, { type: "tick" }, () => invalid), RangeError);
+  }
+  assert.throws(() => createFocusSession(() => 0, "fuso-inválido"), RangeError);
+});
+
+test("transições são determinísticas e não alteram o estado recebido", () => {
+  const initial: FocusSession = Object.freeze({
+    ...createFocusSession(() => 0, "UTC"), blocks: Object.freeze([]),
+  });
+  const active = transitionFocusSession(initial, { type: "start" }, () => 0);
+  Object.freeze(active);
+  const action = { type: "tick" } as const;
+  assert.deepEqual(transitionFocusSession(active, action, () => 1_000), transitionFocusSession(active, action, () => 1_000));
+  assert.equal(initial.status, "idle");
+  assert.equal(active.activeMs, 0);
+});
