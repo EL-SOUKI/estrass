@@ -3,8 +3,13 @@ export const CONFIRMATION_MS = 60_000;
 export const MAX_INTERRUPTION_MS = 30_000;
 
 export type Clock = () => number;
+/** Deve produzir uma identidade global nova a cada chamada; não usar apenas horários. */
+export type IdGenerator = () => string;
+const generateId: IdGenerator = () => globalThis.crypto.randomUUID();
 export type SessionStatus = "idle" | "active" | "paused" | "confirming" | "ended";
 export interface FocusBlock {
+  /** Opcional somente para compatibilidade com evidências legadas. */
+  readonly blockId?: string;
   readonly id: number;
   readonly date: string;
   readonly completedAt: number;
@@ -12,6 +17,8 @@ export interface FocusBlock {
   readonly confirmedAt: number | null;
 }
 export interface FocusSession {
+  /** Opcional somente para compatibilidade com projeções legadas do armazenamento. */
+  readonly sessionId?: string;
   readonly status: SessionStatus;
   readonly timeZone: string;
   readonly date: string;
@@ -19,6 +26,13 @@ export interface FocusSession {
   readonly activeMs: number;
   readonly partialMs: number;
   readonly blocks: readonly FocusBlock[];
+}
+export interface IdentifiedFocusBlock extends FocusBlock {
+  readonly blockId: string;
+}
+export interface IdentifiedFocusSession extends FocusSession {
+  readonly sessionId: string;
+  readonly blocks: readonly IdentifiedFocusBlock[];
 }
 export type FocusAction =
   | { type: "start" | "tick" | "pause" | "resume" | "end" | "visibility-lost" }
@@ -42,10 +56,11 @@ function dateAt(now: number, timeZone: string): string {
 export function createFocusSession(
   clock: Clock,
   timeZone = "America/Sao_Paulo",
-): FocusSession {
+  createId: IdGenerator = generateId,
+): IdentifiedFocusSession {
   const now = readClock(clock);
   return {
-    status: "idle", timeZone, date: dateAt(now, timeZone),
+    status: "idle", timeZone, date: dateAt(now, timeZone), sessionId: createId(),
     lastObservedAt: now, activeMs: 0, partialMs: 0, blocks: [],
   };
 }
@@ -58,9 +73,22 @@ export function createFocusSession(
  * activeMs inclui blocos não confirmados; somente blocks confirmados são evidência.
  */
 export function transitionFocusSession(
+  previous: IdentifiedFocusSession,
+  action: FocusAction,
+  clock: Clock,
+  createId?: IdGenerator,
+): IdentifiedFocusSession;
+export function transitionFocusSession(
   previous: FocusSession,
   action: FocusAction,
   clock: Clock,
+  createId?: IdGenerator,
+): FocusSession;
+export function transitionFocusSession(
+  previous: FocusSession,
+  action: FocusAction,
+  clock: Clock,
+  createId: IdGenerator = generateId,
 ): FocusSession {
   if (previous.status === "ended") return previous;
   const now = readClock(clock);
@@ -86,7 +114,7 @@ export function transitionFocusSession(
         state = {
           ...state, status: "confirming", partialMs: 0,
           blocks: [...state.blocks, {
-            id: state.blocks.length + 1, date, completedAt,
+            id: state.blocks.length + 1, blockId: createId(), date, completedAt,
             deadline: completedAt + CONFIRMATION_MS, confirmedAt: null,
           }],
         };

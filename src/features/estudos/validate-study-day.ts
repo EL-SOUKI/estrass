@@ -26,10 +26,30 @@ function timestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15;
 }
 
+// Aceita UUIDs e geradores injetados, sem normalizar identidades diferentes.
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 200
+    && !/[\s\p{Cc}]/u.test(value);
+}
+
+interface ModernEvidence {
+  sessionId: string;
+  fingerprint: string;
+  completedAt: number;
+  conflicted: boolean;
+}
+
 /**
  * Consome somente blocos do motor, nunca activeMs ou registros do calendário.
  * O contrato atual garante 300s por bloco e prazo de 60s para confirmação.
- * Sem ID global, conclusões no mesmo instante contam uma vez, mesmo com outro ID.
+ * Modernos usam sessionId/blockId; ambos ausentes mantêm a regra por completedAt.
+ * Identificadores incompletos/malformados não viram evidência legada.
+ * Entre candidatos temporalmente válidos, um blockId com sessão ou dados diferentes
+ * é contraditório e perde todo crédito, independentemente da ordem dos snapshots.
+ * O ID numérico continua local; alterá-lo não cria outra identidade global.
+ * Legados no instante de um moderno não somam crédito, inclusive em conflitos.
+ * Sem identidade histórica, é impossível distinguir cópia de outro bloco nesse
+ * instante: prefere-se subcontagem a conceder crédito duplicado.
  * Tipos estruturais não autenticam origem: o chamador deve fornecer sessões confiáveis.
  * Sessões de outros fusos são ignoradas para não reinterpretar suas datas civis.
  */
@@ -41,6 +61,9 @@ export function validateStudyDay({ date, sessions, now, timeZone }: StudyDayInpu
   });
   const dateAt = (instant: number) => formatter.format(instant);
   const completions = new Set<number>();
+  const modern = new Map<string, ModernEvidence>();
+  const modernCompletions = new Set<number>();
+  const localIdentities = new Map<string, string>();
 
   if (date <= dateAt(now) && Array.isArray(sessions)) {
     for (const session of sessions) {
@@ -55,11 +78,39 @@ export function validateStudyDay({ date, sessions, now, timeZone }: StudyDayInpu
           || block.confirmedAt > now || dateAt(block.completedAt) !== date
           || dateAt(block.confirmedAt) !== date || ids.has(block.id)) continue;
         ids.add(block.id);
-        completions.add(block.completedAt);
+        if (session.sessionId === undefined && block.blockId === undefined) {
+          completions.add(block.completedAt);
+          continue;
+        }
+        if (!validId(session.sessionId) || !validId(block.blockId)) continue;
+
+        modernCompletions.add(block.completedAt);
+        const fingerprint = JSON.stringify([block.date, block.completedAt, block.deadline, block.confirmedAt]);
+        const existing = modern.get(block.blockId);
+        if (existing) {
+          if (existing.sessionId !== session.sessionId || existing.fingerprint !== fingerprint) {
+            existing.conflicted = true;
+          }
+        } else {
+          modern.set(block.blockId, {
+            sessionId: session.sessionId, fingerprint, completedAt: block.completedAt, conflicted: false,
+          });
+        }
+        // Um mesmo slot local de uma sessão não pode virar dois blocos globais
+        // em snapshots diferentes. Cópias com id local alterado não somam crédito.
+        const localKey = JSON.stringify([session.sessionId, block.id]);
+        const previousBlockId = localIdentities.get(localKey);
+        if (previousBlockId !== undefined && previousBlockId !== block.blockId) {
+          modern.get(previousBlockId)!.conflicted = true;
+          modern.get(block.blockId)!.conflicted = true;
+        } else {
+          localIdentities.set(localKey, block.blockId);
+        }
       }
     }
   }
 
-  const confirmedBlocks = completions.size;
+  const confirmedBlocks = [...modern.values()].filter(record => !record.conflicted).length
+    + [...completions].filter(completedAt => !modernCompletions.has(completedAt)).length;
   return { date, confirmedBlocks, confirmedSeconds: confirmedBlocks * 300, validated: confirmedBlocks >= 2 };
 }

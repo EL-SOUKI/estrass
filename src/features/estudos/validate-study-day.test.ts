@@ -13,17 +13,20 @@ const date = "2026-11-04";
 const timeZone = "America/Sao_Paulo";
 const now = Date.parse("2026-11-04T20:00:00Z");
 
+let nextIdentity = 0;
+
 function session(start = "2026-11-04T12:00:00Z", count = 2): FocusSession {
   let time = Date.parse(start);
-  let state = createFocusSession(() => time, timeZone);
-  state = transitionFocusSession(state, { type: "start" }, () => time);
+  const createId = () => `validator-${++nextIdentity}`;
+  let state = createFocusSession(() => time, timeZone, createId);
+  state = transitionFocusSession(state, { type: "start" }, () => time, createId);
   for (let block = 1; block <= count; block++) {
-    if (block > 1) state = transitionFocusSession(state, { type: "resume" }, () => time);
+    if (block > 1) state = transitionFocusSession(state, { type: "resume" }, () => time, createId);
     for (let tick = 0; tick < 10; tick++) {
       time += 30_000;
-      state = transitionFocusSession(state, { type: "tick" }, () => time);
+      state = transitionFocusSession(state, { type: "tick" }, () => time, createId);
     }
-    state = transitionFocusSession(state, { type: "confirm", blockId: block }, () => time);
+    state = transitionFocusSession(state, { type: "confirm", blockId: block }, () => time, createId);
   }
   return state;
 }
@@ -126,4 +129,127 @@ test("é determinístico, preserva entradas congeladas e mantém evidências exp
   const sessions = Object.freeze([source]);
   assert.deepEqual(validate(sessions), validate(sessions));
   assert.equal(validate(sessions).validated, true);
+});
+
+function legacy(source: FocusSession): FocusSession {
+  const { sessionId: omittedSessionId, ...rest } = source;
+  void omittedSessionId;
+  return { ...rest, blocks: source.blocks.map(block => {
+    const { blockId: omittedBlockId, ...rest } = block;
+    void omittedBlockId;
+    return rest;
+  }) };
+}
+
+test("sessões modernas distintas contam blocos concluídos no mesmo milissegundo", () => {
+  const a = session(undefined, 1);
+  const b = session(undefined, 1);
+  assert.notEqual(a.sessionId, b.sessionId);
+  assert.notEqual(a.blocks[0].blockId, b.blocks[0].blockId);
+  assert.equal(a.blocks[0].completedAt, b.blocks[0].completedAt);
+  assert.deepEqual(validate([a, b]), { date, confirmedBlocks: 2, confirmedSeconds: 600, validated: true });
+});
+
+test("identidades distintas na mesma sessão não colidem pelo timestamp", () => {
+  const source = session();
+  const first = source.blocks[0];
+  const blocks = [first, { ...first, id: 2, blockId: source.blocks[1].blockId }];
+  assert.equal(validate([{ ...source, blocks }]).confirmedBlocks, 2);
+});
+
+test("repetições e snapshots progressivos modernos concedem crédito uma vez", () => {
+  const full = session();
+  const partial = { ...full, blocks: full.blocks.slice(0, 1) };
+  const copy = { ...full, blocks: full.blocks.map(block => ({ ...block })) };
+  assert.equal(validate([partial, full, copy, partial]).confirmedBlocks, 2);
+  assert.equal(validate([copy, full, partial]).confirmedBlocks, 2);
+});
+
+test("legados mantêm deduplicação conservadora por conclusão e IDs locais", () => {
+  const a = legacy(session(undefined, 1));
+  const b = legacy(session(undefined, 1));
+  assert.equal(validate([a, b, { ...a, blocks: a.blocks.map(b => ({ ...b, id: 99 })) }]).confirmedBlocks, 1);
+  assert.equal(validate([legacy(session())]).validated, true);
+  assert.equal(validate([a, legacy(session("2026-11-04T13:00:00Z", 1))]).confirmedBlocks, 2);
+});
+
+test("mistura não duplica cópia legada e preserva modernos coincidentes", () => {
+  const a = session(undefined, 1);
+  const b = session(undefined, 1);
+  const old = legacy(a);
+  const separate = legacy(session("2026-11-04T13:00:00Z", 1));
+  assert.equal(validate([old, a, old]).confirmedBlocks, 1);
+  assert.equal(validate([a, b, old, separate]).confirmedBlocks, 3);
+  assert.deepEqual(validate([old, a, b, separate]), validate([separate, b, a, old]));
+});
+
+test("IDs incompletos ou malformados não recebem fallback legado", () => {
+  const source = session(undefined, 1);
+  const block = source.blocks[0];
+  for (const invalid of [undefined, null, "", " ", " bad", "bad ", "bad\n", "a\u0000b", 1, {}, "x".repeat(201)]) {
+    const badSession = { ...source, sessionId: invalid } as FocusSession;
+    const badBlock = { ...source, blocks: [{ ...block, blockId: invalid }] } as FocusSession;
+    assert.equal(validate([badSession]).confirmedBlocks, 0);
+    assert.equal(validate([badBlock]).confirmedBlocks, 0);
+    assert.equal(validate([source, badSession, badBlock]).confirmedBlocks, 1);
+  }
+  assert.equal(validate([legacy(source)]).confirmedBlocks, 1);
+});
+
+test("mesmo bloco com dados temporais conflitantes perde crédito em qualquer ordem", () => {
+  const source = session(undefined, 1);
+  const block = source.blocks[0];
+  const conflicts = [
+    { ...block, confirmedAt: block.confirmedAt! + 1 },
+    { ...block, completedAt: block.completedAt + 1, deadline: block.deadline + 1,
+      confirmedAt: block.confirmedAt! + 1 },
+  ];
+  for (const changed of conflicts) {
+    const conflict = { ...source, blocks: [changed] };
+    assert.equal(validate([source, conflict]).confirmedBlocks, 0);
+    assert.equal(validate([conflict, source]).confirmedBlocks, 0);
+    assert.equal(validate([legacy(source), source, conflict]).confirmedBlocks, 0);
+  }
+});
+
+test("blockId global repetido em outra sessão é contraditório", () => {
+  const source = session(undefined, 1);
+  const conflict = { ...source, sessionId: "another-session" };
+  assert.equal(validate([source, conflict]).confirmedBlocks, 0);
+  assert.equal(validate([conflict, source]).confirmedBlocks, 0);
+});
+
+test("slot local não pode receber identidades globais diferentes entre snapshots", () => {
+  const source = session(undefined, 1);
+  const conflict = { ...source, blocks: [{ ...source.blocks[0], blockId: "another-block" }] };
+  assert.equal(validate([source, conflict]).confirmedBlocks, 0);
+  assert.equal(validate([conflict, source]).confirmedBlocks, 0);
+});
+
+test("evidências inválidas não criam crédito nem anulam moderno válido", () => {
+  const source = session(undefined, 1);
+  const block = source.blocks[0];
+  for (const patch of [{ confirmedAt: null }, { confirmedAt: block.deadline + 1 },
+    { confirmedAt: block.completedAt - 1 }, { deadline: block.deadline - 1 }]) {
+    const invalid = { ...source, blocks: [{ ...block, ...patch }] };
+    assert.equal(validate([invalid]).confirmedSeconds, 0);
+    assert.equal(validate([invalid, source]).confirmedSeconds, 300);
+  }
+  assert.equal(validate([legacy(session())]).confirmedSeconds, 600);
+});
+
+test("conjunto misto congelado não é alterado ao resolver conflitos e duplicatas", () => {
+  const source = session();
+  const old = legacy(source);
+  const conflict = { ...source, blocks: [{ ...source.blocks[0], confirmedAt: source.blocks[0].confirmedAt! + 1 }] };
+  const input = [source, old, conflict, source];
+  const before = JSON.stringify(input);
+  for (const item of input) {
+    item.blocks.forEach(Object.freeze);
+    Object.freeze(item.blocks);
+    Object.freeze(item);
+  }
+  Object.freeze(input);
+  assert.equal(validate(input).confirmedBlocks, 1);
+  assert.equal(JSON.stringify(input), before);
 });

@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { FocusAction, FocusSession } from "./focus-session";
+import type { FocusAction, FocusSession, IdGenerator } from "./focus-session";
 
 const modulePath = "./focus-session.ts";
 const { createFocusSession, transitionFocusSession, getDailyFocusResults }:
   typeof import("./focus-session") = await import(modulePath);
 
-function setup(start = "2026-11-04T12:00:00Z", timeZone = "America/Sao_Paulo") {
+function setup(start = "2026-11-04T12:00:00Z", timeZone = "America/Sao_Paulo", createId?: IdGenerator) {
   let now = Date.parse(start);
   const clock = () => now;
-  let state = createFocusSession(clock, timeZone);
+  let state = createFocusSession(clock, timeZone, createId);
   return {
     get state() { return state; },
     advance(ms: number) { now += ms; },
-    act(action: FocusAction) { state = transitionFocusSession(state, action, clock); return state; },
+    act(action: FocusAction) { state = transitionFocusSession(state, action, clock, createId); return state; },
     block() {
       for (let i = 0; i < 10; i++) {
         now += 30_000;
-        state = transitionFocusSession(state, { type: "tick" }, clock);
+        state = transitionFocusSession(state, { type: "tick" }, clock, createId);
       }
     },
   };
@@ -205,4 +205,100 @@ test("transições são determinísticas e não alteram o estado recebido", () =
   assert.deepEqual(transitionFocusSession(active, action, () => 1_000), transitionFocusSession(active, action, () => 1_000));
   assert.equal(initial.status, "idle");
   assert.equal(active.activeMs, 0);
+});
+
+function sequentialIds(): IdGenerator {
+  let next = 0;
+  return () => `test-id-${++next}`;
+}
+
+test("geração padrão usa UUID criptográfico sem depender do relógio", (t) => {
+  const sessionUuid = "12345678-1234-4234-8234-123456789abc";
+  const blockUuid = "12345678-1234-4234-8234-123456789abd";
+  let calls = 0;
+  const randomUUID = t.mock.method(globalThis.crypto, "randomUUID",
+    () => calls++ === 0 ? sessionUuid : blockUuid);
+  const s = setup();
+  assert.equal(s.state.sessionId, sessionUuid);
+  s.act({ type: "start" });
+  s.block();
+  assert.equal(s.state.blocks[0].blockId, blockUuid);
+  assert.equal(randomUUID.mock.callCount(), 2);
+});
+
+test("sessões no mesmo instante recebem identidades distintas por injeção", () => {
+  const createId = sequentialIds();
+  const first = setup(undefined, undefined, createId);
+  const second = setup(undefined, undefined, createId);
+  assert.equal(first.state.sessionId, "test-id-1");
+  assert.equal(second.state.sessionId, "test-id-2");
+  assert.equal(first.state.lastObservedAt, second.state.lastObservedAt);
+});
+
+test("blocos de sessões distintas no mesmo instante mantêm identidades distintas", () => {
+  const createId = sequentialIds();
+  const first = setup(undefined, undefined, createId);
+  const second = setup(undefined, undefined, createId);
+  for (const s of [first, second]) { s.act({ type: "start" }); s.block(); }
+  assert.equal(first.state.blocks[0].completedAt, second.state.blocks[0].completedAt);
+  assert.equal(first.state.blocks[0].id, second.state.blocks[0].id);
+  assert.equal(first.state.blocks[0].blockId, "test-id-3");
+  assert.equal(second.state.blocks[0].blockId, "test-id-4");
+});
+
+test("identidades são estáveis e geradas somente ao criar sessões e blocos", () => {
+  let calls = 0;
+  const s = setup(undefined, undefined, () => `identity-${++calls}`);
+  const sessionId = s.state.sessionId;
+  const act = (action: FocusAction) => {
+    s.act(action);
+    assert.equal(s.state.sessionId, sessionId);
+  };
+  act({ type: "start" });
+  act({ type: "pause" });
+  act({ type: "resume" });
+  s.block();
+  const blockId = s.state.blocks[0].blockId;
+  assert.equal(calls, 2);
+  act({ type: "confirm", blockId: 1 });
+  act({ type: "resume" });
+  s.block();
+  assert.equal(s.state.sessionId, sessionId);
+  assert.notEqual(s.state.blocks[1].blockId, blockId);
+  assert.deepEqual(s.state.blocks.map(b => b.id), [1, 2]);
+  act({ type: "confirm", blockId: 2 });
+  act({ type: "visibility-lost" });
+  act({ type: "end" });
+  act({ type: "tick" });
+  assert.equal(s.state.blocks[0].blockId, blockId);
+  assert.deepEqual(s.state.blocks.map(b => b.blockId), ["identity-2", "identity-3"]);
+  assert.equal(calls, 3);
+});
+
+test("injeção reproduz deterministicamente inclusive a conclusão de blocos", () => {
+  const run = () => {
+    const s = setup(undefined, undefined, sequentialIds());
+    s.act({ type: "start" });
+    s.block();
+    s.act({ type: "confirm", blockId: 1 });
+    return s.state;
+  };
+  assert.deepEqual(run(), run());
+});
+
+test("identidades sobrevivem à virada do dia e à regressão do relógio", () => {
+  const s = setup("2026-11-05T02:50:00Z", undefined, sequentialIds());
+  s.act({ type: "start" });
+  s.block();
+  s.act({ type: "confirm", blockId: 1 });
+  const sessionId = s.state.sessionId;
+  const blockId = s.state.blocks[0].blockId;
+  s.advance(600_000);
+  s.act({ type: "tick" });
+  s.act({ type: "resume" });
+  s.advance(-1_000);
+  s.act({ type: "tick" });
+  assert.equal(s.state.sessionId, sessionId);
+  assert.equal(s.state.blocks[0].blockId, blockId);
+  assert.equal(s.state.status, "paused");
 });
