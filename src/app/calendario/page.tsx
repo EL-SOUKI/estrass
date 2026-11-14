@@ -3,8 +3,8 @@ import { Sidebar } from "@/components/sidebar";
 import { StudyCalendar } from "@/features/calendario/study-calendar";
 
 export const metadata: Metadata = {
-  title: "Calendário de Estudos | JUH",
-  description: "Registre seus dias de estudo e descanso no calendário local do JUH.",
+  title: "Calendário de Estudos | Estrass",
+  description: "Registre seus dias de estudo e descanso no calendário local do Estrass.",
 };
 
 export default function CalendarPage() {

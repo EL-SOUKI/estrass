@@ -25,7 +25,7 @@ a:focus-visible, button:focus-visible { outline: 3px solid #26a17b; outline-offs
 .dashboard-shell { display: grid; grid-template-columns: 252px minmax(0, 1fr); min-height: 100vh; }
 .sidebar { position: sticky; top: 0; display: flex; height: 100vh; flex-direction: column; background: #123e34; color: #fff; padding: 34px 20px 20px; }
 .brand { display: flex; align-items: center; gap: 12px; padding: 0 12px; }
-.brand-mark { display: flex; height: 44px; width: 42px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: 12px; background: #c6e8bb; color: #123e34; font-size: 36px; font-weight: 700; line-height: 1; padding-bottom: 8px; }
+.brand-mark { display: flex; height: 44px; width: 42px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: 12px; background: #c6e8bb; color: #123e34; font-size: 28px; font-weight: 700; line-height: 1; }
 .nav-caption { margin: 48px 12px 16px; color: #b4cbc3; font-size: 9px; font-weight: 600; letter-spacing: .16em; }
 .nav-list { display: grid; gap: 7px; }
 .nav-item { display: flex; width: 100%; min-height: 48px; align-items: center; gap: 12px; border-radius: 9px; padding: 12px; text-align: left; font-size: 13px; color: #cadbd5; }

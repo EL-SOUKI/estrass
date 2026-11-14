@@ -11,7 +11,7 @@ const navigation: { label: string; icon: IconName }[] = [
 export function Sidebar({ active }: { active: "inicio" | "calendario" }) {
   return (
       <aside className="sidebar" aria-label="Menu lateral">
-        <div className="brand"><span className="brand-mark" aria-hidden="true">j.</span><div><span className="text-2xl font-bold tracking-tight">JUH</span><p className="text-xs text-white/65">Seu próximo passo no Direito.</p></div></div>
+        <div className="brand"><span className="brand-mark" aria-hidden="true">E</span><div><span className="text-2xl font-bold tracking-tight">Estrass</span><p className="text-xs text-white/65">Seu próximo passo no Direito.</p></div></div>
         <p className="nav-caption">SEU ESPAÇO DE ESTUDOS</p>
         <nav aria-label="Navegação principal">
           <ul className="nav-list">
@@ -21,7 +21,7 @@ export function Sidebar({ active }: { active: "inicio" | "calendario" }) {
           </ul>
         </nav>
         <div className="sidebar-note"><Icon name="book" /><p>Conhecimento que abre caminhos.</p><span>Um dia de estudo por vez.</span></div>
-        <div className="sidebar-footer"><span className="status-dot" /> JUH · Versão inicial</div>
+        <div className="sidebar-footer"><span className="status-dot" /> Estrass · Versão inicial</div>
       </aside>
   );
 }

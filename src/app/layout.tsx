@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "JUH | Seu espaço de estudos jurídicos",
-  description: "Organize seus estudos jurídicos e acompanhe sua jornada com o JUH. Conheça a primeira versão demonstrativa do dashboard.",
+  title: "Estrass | Seu espaço de estudos jurídicos",
+  description: "Organize seus estudos jurídicos e acompanhe sua jornada com o Estrass. Conheça a primeira versão demonstrativa do dashboard.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
