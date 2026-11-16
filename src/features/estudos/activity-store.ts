@@ -14,7 +14,8 @@ export interface ActivityEvidence {
 }
 
 export type ActivityError = "read-failed" | "invalid-data" | "unsupported-version"
-  | "invalid-records" | "invalid-input" | "conflict" | "write-failed";
+  | "invalid-records" | "invalid-input" | "conflict" | "write-failed"
+  | "lock-unavailable" | "lock-failed";
 
 export interface ActivityResult {
   readonly ok: boolean;
@@ -114,17 +115,45 @@ export function readActivities(storage: ActivityStorage): ActivityResult {
   catch { return { ok: false, evidence: [], rejectedRecords: 0, error: "read-failed" }; }
 }
 
+/** Nome compartilhado por todos os escritores de atividades da mesma origem. */
+export const ACTIVITY_LOCK_NAME = "estrass:atividades:persistencia:v1";
+
+/** O adaptador deve executar e aguardar a seção sob exclusão mútua e liberar
+ * o bloqueio tanto no sucesso quanto na exceção. Injeção destinada a testes
+ * ou coordenadores com garantia equivalente entre abas; mutex local não basta. */
+export interface ActivityLockCoordinator {
+  request<T>(name: string, options: { mode: "exclusive" }, operation: () => T): Promise<T>;
+}
+
 /**
- * Acrescenta evidências, nunca substitui o histórico pelo snapshot de uma aba.
- * Releitura detecta conflitos observáveis, mas getItem/setItem não são atômicos:
- * outra aba ainda pode gravar entre a última leitura e setItem e perder dados.
- * Uma integração que exija exclusão mútua deve serializar TODOS os escritores
- * (por exemplo, Web Locks) ou adotar armazenamento transacional.
- * Em eventos storage, o consumidor deve reler; não manter cópia como fonte única.
- * Dados corrompidos/versões desconhecidas bloqueiam gravações, sem apagar o bruto.
+ * Única entrada pública de gravação. Leitura, validação, deduplicação e escrita
+ * ficam sob o mesmo Web Lock. Não recebe snapshots do histórico como fonte.
+ * Web Locks exige suporte do navegador e contexto seguro; sem a API não escreve.
+ * Não protege contra versões antigas ou escritores diretos de localStorage que
+ * ignorem este nome de bloqueio. Eventos storage exigem releitura do consumidor.
  * Persistência local não autentica a origem das evidências.
  */
-export function appendActivities(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
+export async function appendActivities(
+  storage: ActivityStorage,
+  sessions: readonly FocusSession[],
+  coordinator?: ActivityLockCoordinator | null,
+): Promise<ActivityResult> {
+  try {
+    // Resolução apenas na chamada: nenhuma API do navegador é lida ao importar.
+    const locks = coordinator === undefined
+      ? (typeof navigator !== "undefined" ? navigator.locks : undefined)
+      : coordinator;
+    if (!locks) return { ok: false, evidence: [], rejectedRecords: 0, error: "lock-unavailable" };
+    return await locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" },
+      () => appendActivitiesLocked(storage, sessions));
+  } catch {
+    return { ok: false, evidence: [], rejectedRecords: 0, error: "lock-failed" };
+  }
+}
+
+// Privada: a interface não pode importar uma gravação sem coordenação.
+// A releitura defensiva continua detectando interferências de escritores antigos.
+function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
   let raw: string | null;
   try { raw = storage.getItem(ACTIVITY_STORAGE_KEY); }
   catch { return { ok: false, evidence: [], rejectedRecords: 0, error: "read-failed" }; }
