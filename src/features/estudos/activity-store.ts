@@ -8,6 +8,7 @@ export interface ActivityStorage {
 }
 
 export interface ActivityEvidence {
+  readonly sessionId?: string;
   readonly timeZone: string;
   readonly block: FocusBlock & { readonly confirmedAt: number };
 }
@@ -31,9 +32,17 @@ function timestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15;
 }
 
+// Mesmo contrato de identidade de validateStudyDay; não normaliza os IDs.
+function validId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 200
+    && !/[\s\p{Cc}]/u.test(value);
+}
+
 function parseEvidence(value: unknown): ActivityEvidence | null {
   if (!object(value) || typeof value.timeZone !== "string" || !object(value.block)) return null;
   const { id, date, completedAt, deadline, confirmedAt } = value.block;
+  if (("sessionId" in value || "blockId" in value.block)
+    && (!validId(value.sessionId) || !validId(value.block.blockId))) return null;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1
     || typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith("0000-")
     || !timestamp(completedAt) || !timestamp(deadline) || !timestamp(confirmedAt)
@@ -44,13 +53,36 @@ function parseEvidence(value: unknown): ActivityEvidence | null {
     });
     if (formatter.format(completedAt) !== date || formatter.format(confirmedAt) !== date) return null;
   } catch { return null; }
-  return { timeZone: value.timeZone, block: { id, date, completedAt, deadline, confirmedAt } };
+  return { ...value, timeZone: value.timeZone, block: { ...value.block, id, date, completedAt, deadline, confirmedAt } };
 }
 
-// Mesma identidade conservadora de validateStudyDay; IDs são locais à sessão.
+// O ID numérico é local e não diferencia cópias da mesma identidade global.
+function identity(record: ActivityEvidence): string {
+  return record.sessionId === undefined
+    ? JSON.stringify(["legacy", record.block.completedAt])
+    : JSON.stringify(["modern", record.block.blockId]);
+}
+
 function unique(records: readonly ActivityEvidence[]): ActivityEvidence[] {
-  return [...new Map([...records].reverse().map(record => [record.block.completedAt, record])).values()]
+  return [...new Map([...records].reverse().map(record => [identity(record), record])).values()]
     .sort((a, b) => a.block.completedAt - b.block.completedAt);
+}
+
+function conflicting(records: readonly ActivityEvidence[]): boolean {
+  const blocks = new Map<string, string>();
+  const slots = new Map<string, string>();
+  for (const { sessionId, timeZone, block } of records) {
+    if (sessionId === undefined) continue;
+    const blockId = block.blockId!;
+    const fingerprint = JSON.stringify([sessionId, timeZone, block.date,
+      block.completedAt, block.deadline, block.confirmedAt]);
+    const slot = JSON.stringify([sessionId, block.id]);
+    if ((blocks.has(blockId) && blocks.get(blockId) !== fingerprint)
+      || (slots.has(slot) && slots.get(slot) !== blockId)) return true;
+    blocks.set(blockId, fingerprint);
+    slots.set(slot, blockId);
+  }
+  return false;
 }
 
 function decode(raw: string | null): ActivityResult {
@@ -68,6 +100,10 @@ function decode(raw: string | null): ActivityResult {
     if (record) evidence.push(record);
     else rejectedRecords++;
   }
+  // Não escolhe um vencedor nem permite fallback legado em histórico contraditório.
+  // O bruto fica intacto e toda escrita é bloqueada até resolução explícita.
+  if (conflicting(evidence)) return { ok: false, evidence: [],
+    rejectedRecords: data.evidence.length, error: "invalid-records" };
   return { ok: rejectedRecords === 0, evidence: unique(evidence), rejectedRecords,
     ...(rejectedRecords > 0 ? { error: "invalid-records" as const } : {}) };
 }
@@ -102,19 +138,30 @@ export function appendActivities(storage: ActivityStorage, sessions: readonly Fo
     for (const block of session.blocks) {
       // Pendências normais do motor não são evidências persistíveis.
       if (block && block.confirmedAt === null) continue;
-      const record = parseEvidence({ timeZone: session.timeZone, block });
+      const record = parseEvidence({ timeZone: session.timeZone,
+        ...("sessionId" in session ? { sessionId: session.sessionId } : {}), block });
       if (!record || ids.has(record.block.id)) return { ...current, ok: false, error: "invalid-input" };
       ids.add(record.block.id);
       additions.push(record);
     }
   }
+  const stored: ActivityEvidence[] = raw === null ? [] : JSON.parse(raw).evidence;
+  if (conflicting([...stored, ...additions])) {
+    return { ...current, ok: false, error: "invalid-input" };
+  }
   let latest: string | null;
   try { latest = storage.getItem(ACTIVITY_STORAGE_KEY); }
   catch { return { ...current, ok: false, error: "read-failed" }; }
   if (latest !== raw) return { ...decode(latest), ok: false, error: "conflict" };
-  const evidence = unique([...current.evidence, ...additions]);
-  if (JSON.stringify(evidence) === JSON.stringify(current.evidence)) return current;
-  try { storage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify({ version: 1, evidence })); }
+  // Acrescenta ao bruto: preserva campos desconhecidos e cópias históricas,
+  // inclusive metadados distintos de registros com a mesma identidade.
+  const envelope = raw === null ? { version: 1, evidence: [] } : JSON.parse(raw);
+  const known = new Set(current.evidence.map(identity));
+  const fresh = unique(additions).filter(record => !known.has(identity(record)));
+  if (fresh.length === 0) return current;
+  const evidence = unique([...current.evidence, ...fresh]);
+  try { storage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify({ ...envelope,
+    evidence: [...envelope.evidence, ...fresh] })); }
   catch { return { ...current, ok: false, error: "write-failed" }; }
   return { ok: true, evidence, rejectedRecords: 0 };
 }
@@ -125,7 +172,8 @@ export function activitiesToFocusSessions(evidence: readonly ActivityEvidence[])
     const parsed = parseEvidence(record);
     if (!parsed) throw new RangeError("Evidência inválida");
     const { timeZone, block } = parsed;
-    return { status: "ended", timeZone, date: block.date, lastObservedAt: block.confirmedAt,
+    return { ...(parsed.sessionId === undefined ? {} : { sessionId: parsed.sessionId }),
+      status: "ended", timeZone, date: block.date, lastObservedAt: block.confirmedAt,
       activeMs: 300_000, partialMs: 0, blocks: [block] };
   });
 }

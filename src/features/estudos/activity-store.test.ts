@@ -194,3 +194,134 @@ test("projeção integra com validateStudyDay sem colidir IDs locais", () => {
     timeZone: "America/Sao_Paulo", now: Date.parse("2026-11-04T20:00:00Z") }).validated, true);
   assert.equal(sessions[0].status, "ended");
 });
+
+function legacy(source: FocusSession): FocusSession {
+  const { sessionId: omittedSessionId, ...rest } = source;
+  void omittedSessionId;
+  return { ...rest, blocks: source.blocks.map(block => {
+    const { blockId: omittedBlockId, ...rest } = block;
+    void omittedBlockId;
+    return rest;
+  }) };
+}
+
+function count(storage: ActivityStorage): number {
+  return validateStudyDay({ date: "2026-11-04",
+    sessions: activitiesToFocusSessions(readActivities(storage).evidence),
+    timeZone: "America/Sao_Paulo", now: Date.parse("2026-11-04T20:00:00Z") }).confirmedBlocks;
+}
+
+test("preserva IDs exatos em gravação, leitura, projeção e operações repetidas", () => {
+  const storage = new MemoryStorage();
+  const source = session();
+  const before = JSON.stringify(source);
+  source.blocks.forEach(Object.freeze);
+  Object.freeze(source.blocks);
+  Object.freeze(source);
+  appendActivities(storage, [source]);
+  appendActivities(storage, [session("2026-11-05T12:00:00Z")]);
+  appendActivities(storage, [source]);
+  const [record] = readActivities(storage).evidence;
+  const [projected] = activitiesToFocusSessions([record]);
+  assert.equal(record.sessionId, source.sessionId);
+  assert.equal(record.block.blockId, source.blocks[0].blockId);
+  assert.equal(projected.sessionId, source.sessionId);
+  assert.deepEqual(projected.blocks, source.blocks);
+  assert.equal(JSON.stringify(source), before);
+  assert.equal(storage.writes, 2);
+});
+
+test("dois modernos distintos no mesmo instante sobrevivem e validam o dia", () => {
+  const storage = new MemoryStorage();
+  const sources = [session(), session()];
+  assert.equal(appendActivities(storage, sources).evidence.length, 2);
+  assert.equal(readActivities(storage).evidence.length, 2);
+  assert.equal(count(storage), 2);
+  appendActivities(storage, sources);
+  assert.equal(storage.writes, 1);
+});
+
+test("legados mantêm deduplicação histórica e coexistem com modernos", () => {
+  const storage = new MemoryStorage();
+  const old = legacy(session());
+  appendActivities(storage, [old, old]);
+  assert.equal(count(storage), 1);
+  const [record] = readActivities(storage).evidence;
+  assert.equal("sessionId" in record, false);
+  assert.equal("blockId" in record.block, false);
+  appendActivities(storage, [session(), session("2026-11-04T13:00:00Z")]);
+  assert.equal(readActivities(storage).evidence.length, 3);
+  assert.equal(count(storage), 2);
+});
+
+test("IDs incompletos ou inválidos são rejeitados sem fallback legado", () => {
+  const source = session();
+  const invalid = [undefined, null, "", "a b", "a\n", "x".repeat(201), 42];
+  for (const value of invalid) {
+    for (const field of ["sessionId", "blockId"]) {
+      const candidate = field === "sessionId" ? { ...source, sessionId: value }
+        : { ...source, blocks: source.blocks.map(block => ({ ...block, blockId: value })) };
+      const storage = new MemoryStorage();
+      assert.equal(appendActivities(storage, [candidate] as unknown as FocusSession[]).error, "invalid-input");
+      assert.equal(storage.writes, 0);
+      const raw = JSON.stringify({ version: 1, evidence: [{ sessionId: candidate.sessionId,
+        timeZone: candidate.timeZone, block: candidate.blocks[0] }] });
+      storage.data.set(key, raw);
+      assert.equal(readActivities(storage).error, "invalid-records");
+      assert.equal(count(storage), 0);
+      assert.equal(appendActivities(storage, [session()]).ok, false);
+      assert.equal(storage.data.get(key), raw);
+    }
+  }
+});
+
+test("conflitos globais e de slot local bloqueiam append e histórico contraditório", () => {
+  const source = session();
+  const variants = [
+    { ...source, sessionId: "outra-sessao" },
+    { ...source, blocks: source.blocks.map(b => ({ ...b, confirmedAt: b.confirmedAt! + 1 })) },
+    { ...source, blocks: source.blocks.map(b => ({ ...b, blockId: "outro-bloco" })) },
+    { ...source, blocks: source.blocks.map(b => ({ ...b, completedAt: b.completedAt + 1,
+      deadline: b.deadline + 1, confirmedAt: b.confirmedAt! + 1 })) },
+  ];
+  for (const variant of variants) {
+    for (const pair of [[source, variant], [variant, source]]) {
+      const storage = new MemoryStorage();
+      appendActivities(storage, [pair[0]]);
+      const before = storage.data.get(key);
+      assert.equal(appendActivities(storage, [pair[1]]).error, "invalid-input");
+      assert.equal(storage.data.get(key), before);
+      const records = pair.map(s => ({ sessionId: s.sessionId, timeZone: s.timeZone, block: s.blocks[0] }));
+      const raw = JSON.stringify({ version: 1, evidence: records });
+      storage.data.set(key, raw);
+      assert.equal(readActivities(storage).error, "invalid-records");
+      assert.equal(count(storage), 0);
+      assert.equal(appendActivities(storage, [session()]).ok, false);
+      assert.equal(storage.data.get(key), raw);
+    }
+  }
+});
+
+test("preserva campos desconhecidos do envelope, registros e blocos ao acrescentar", () => {
+  const storage = new MemoryStorage();
+  const [base] = appendActivities(storage, [session()]).evidence;
+  const records = [1, 2].map(n => ({ ...base, extra: { n }, block: { ...base.block, future: [n] } }));
+  storage.data.set(key, JSON.stringify({ version: 1, future: { keep: true }, evidence: records }));
+  assert.equal(appendActivities(storage, [session("2026-11-05T12:00:00Z")]).ok, true);
+  const saved = JSON.parse(storage.data.get(key)!);
+  assert.deepEqual(saved.future, { keep: true });
+  assert.deepEqual(saved.evidence.slice(0, 2), records);
+  assert.equal(saved.evidence.length, 3);
+});
+
+test("aliases numéricos históricos também protegem slots locais em novos appends", () => {
+  const storage = new MemoryStorage();
+  const source = session();
+  const [record] = appendActivities(storage, [source]).evidence;
+  storage.data.set(key, JSON.stringify({ version: 1, evidence: [record,
+    { ...record, block: { ...record.block, id: 99 } }] }));
+  const before = storage.data.get(key);
+  const variant = { ...source, blocks: source.blocks.map(b => ({ ...b, id: 99, blockId: "novo" })) };
+  assert.equal(appendActivities(storage, [variant]).error, "invalid-input");
+  assert.equal(storage.data.get(key), before);
+});
