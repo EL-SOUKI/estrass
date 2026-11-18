@@ -4,7 +4,7 @@ import { StudyCalendar } from "@/features/calendario/study-calendar";
 
 export const metadata: Metadata = {
   title: "Calendário de Estudos | Estrass",
-  description: "Registre seus dias de estudo e descanso no calendário local do Estrass.",
+  description: "Acompanhe estudos validados automaticamente e planeje descansos no calendário do Estrass.",
 };
 
 export default function CalendarPage() {

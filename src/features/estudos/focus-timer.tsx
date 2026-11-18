@@ -1,0 +1,82 @@
+"use client";
+
+import { BLOCK_MS } from "./focus-session";
+import { useFocusSession } from "./use-focus-session";
+
+const statusNames = {
+  idle: "Pronto para começar", active: "Em foco", paused: "Sessão pausada",
+  confirming: "Confirme sua presença", ended: "Sessão encerrada",
+};
+function time(milliseconds: number) {
+  const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+}
+
+export function FocusTimer() {
+  const { view, start, pause, resume, confirm, end, retry, refresh } = useFocusSession();
+  if (!view) return <p className="panel p-6" role="status">Preparando seu espaço de foco…</p>;
+  const { session, daily, pending, saving, acquiring, ending } = view;
+  const status = session?.status ?? "idle";
+  const last = session?.blocks.at(-1);
+  const confirming = status === "confirming";
+  const progress = confirming ? BLOCK_MS : session?.partialMs ?? 0;
+  const confirmed = session?.blocks.filter(block => block.confirmedAt !== null).length ?? 0;
+  const canStart = !view.releaseFailed && !acquiring && !ending && !saving && !pending && (status === "idle" || status === "ended");
+  return (
+    <div>
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(280px,1fr)]">
+        <section className="panel overflow-hidden" aria-labelledby="focus-title">
+          <div className="panel-heading">
+            <h2 id="focus-title">Bloco de foco · 5 minutos</h2>
+            <span className="demo-pill" role="status">{acquiring ? "Obtendo controle…" : ending ? "Encerrando…" : statusNames[status]}</span>
+          </div>
+          <div className="px-5 py-10 text-center sm:px-10">
+            <p className="text-xs font-medium uppercase tracking-widest text-stone-500">{confirming ? "Bloco concluído" : "Tempo restante no bloco"}</p>
+            <p className="my-6 font-mono text-7xl font-medium tracking-tighter text-emerald-950 sm:text-8xl" role="timer" aria-label="Tempo restante no bloco">{time(BLOCK_MS - progress)}</p>
+            <progress className="h-2 w-full max-w-sm accent-emerald-800" max={BLOCK_MS} value={progress} aria-label="Progresso do bloco de cinco minutos" />
+            <p className="mt-3 text-xs leading-5 text-stone-500">Somente o tempo reconhecido durante o foco entra neste bloco.</p>
+            {confirming && last && (
+              <div className="mt-7 rounded-xl border border-emerald-200 bg-emerald-50 p-5" aria-labelledby="confirmation-title">
+                <h3 id="confirmation-title" className="font-semibold text-emerald-950" role="status">Você concluiu um bloco. Está presente?</h3>
+                <p className="mt-2 text-sm text-emerald-900">Confirme em até <span role="timer" aria-label="Tempo restante para confirmar">{time(last.deadline - view.now)}</span>. Sem confirmação no prazo, este bloco não conta.</p>
+                <button type="button" className="mt-4 min-h-11 rounded-lg bg-emerald-900 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50" disabled={ending} onClick={confirm}>Confirmar bloco</button>
+              </div>
+            )}
+            {status === "paused" && <p className="mt-5 text-sm leading-6 text-stone-600" role="status">{last?.confirmedAt === null ? "O último bloco não foi confirmado no prazo ou mudou de data e não recebe crédito. " : ""}Retome quando estiver pronto. O tempo em pausa não é contado.</p>}
+            <div className="mt-7 flex flex-wrap justify-center gap-3" role="group" aria-label="Controles da sessão">
+              {(status === "idle" || status === "ended") && <button type="button" className="min-h-11 rounded-lg bg-emerald-900 px-6 py-3 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canStart} onClick={() => void start()}>{acquiring ? "Obtendo controle…" : status === "ended" ? "Iniciar nova sessão" : "Iniciar sessão"}</button>}
+              {status === "active" && <button type="button" className="calendar-control" onClick={pause} disabled={ending}>Pausar</button>}
+              {status === "paused" && <button type="button" className="calendar-control" onClick={resume} disabled={ending}>Retomar</button>}
+              {(acquiring || (session && status !== "ended")) && <button type="button" className="calendar-control" onClick={() => void end()} disabled={ending}>{acquiring ? "Cancelar início" : "Encerrar sessão"}</button>}
+            </div>
+            <p className="mt-6 text-sm text-stone-600">Nesta sessão: <strong>{confirmed} {confirmed === 1 ? "bloco confirmado" : "blocos confirmados"}</strong></p>
+            <p className="mt-2 text-xs text-stone-500">{pending ? `${pending} confirmação(ões) ainda não salva(s).` : confirmed ? "Confirmações desta sessão salvas neste navegador." : "Confirme cada bloco para registrar sua presença."}</p>
+          </div>
+        </section>
+        <aside className="space-y-5" aria-label="Progresso e armazenamento">
+          <section className="panel p-6" aria-labelledby="daily-title">
+            <p className="eyebrow mb-3">SUA CONSTÂNCIA</p>
+            <h2 id="daily-title" className="text-lg font-semibold">Meta diária</h2>
+            <p className="mt-2 text-xs text-stone-500">{daily?.date ?? "Data indisponível"} · America/Sao_Paulo</p>
+            <p className="mt-6 text-4xl font-semibold tracking-tight">{daily ? daily.confirmedBlocks : "—"}<span className="text-base font-normal text-stone-500"> / 2 blocos</span></p>
+            <progress className="mt-4 h-2 w-full accent-emerald-800" value={Math.min(daily?.confirmedBlocks ?? 0, 2)} max={2} aria-label="Blocos salvos para a meta diária" />
+            <p className="mt-4 text-sm text-stone-600">Tempo confirmado e salvo hoje: <strong>{daily ? time(daily.confirmedSeconds * 1000) : "indisponível"}</strong></p>
+            <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{daily?.validated ? "Meta diária atingida! Seu estudo de hoje foi validado." : "Dois blocos confirmados e salvos validam o dia. O histórico deste navegador também conta."}</p>
+          </section>
+          <section className="panel p-6" aria-labelledby="save-title">
+            <h2 id="save-title" className="text-sm font-semibold">Seus registros</h2>
+            <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{saving ? "Salvando confirmações… Aguarde antes de sair." : pending ? "Há confirmações apenas na memória desta página. Encerrar a sessão não as descarta, mas sair ou atualizar pode perdê-las." : "Evidências salvas ficam disponíveis neste navegador, mesmo após encerrar a sessão."}</p>
+            {pending > 0 && <button type="button" className="calendar-control mt-4" disabled={saving} onClick={() => void retry()}>Tentar salvar novamente</button>}
+            <button type="button" className="calendar-control mt-4" onClick={refresh}>Reler histórico</button>
+          </section>
+        </aside>
+      </div>
+      {(view.controlError || view.storageError) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{view.storageError && <p>{view.storageError}</p>}</div>}
+      <section className="mt-6 max-w-3xl text-xs leading-6 text-stone-600" aria-label="Como funciona">
+        <p>Mantenha esta página visível durante o foco. Ao trocar de aba, o foco é pausado; lacunas longas, mudanças de data e regressões do relógio também exigem retomada. A confirmação tem prazo de 60 segundos e nunca é automática.</p>
+        <p className="mt-2">Ao sair ou atualizar, o progresso parcial e as confirmações ainda não salvas podem ser perdidos. Não há recuperação de sessões em andamento nesta versão. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>
+        <p className="mt-2">O controle exige Web Locks em contexto seguro e protege apenas instâncias cooperantes da mesma origem e partição do navegador. Não há sincronização entre dispositivos ou perfis. O calendário manual e o dashboard permanecem independentes.</p>
+      </section>
+    </div>
+  );
+}
