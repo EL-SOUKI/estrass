@@ -1,4 +1,7 @@
-export const BLOCK_MS = 300_000;
+// @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
+import { DAILY_GOAL_BLOCKS, DEFAULT_BLOCK_MINUTES, isBlockMinutes, type BlockMinutes } from "./daily-goal.ts";
+
+export const BLOCK_MS = DEFAULT_BLOCK_MINUTES * 60_000;
 export const CONFIRMATION_MS = 60_000;
 export const MAX_INTERRUPTION_MS = 30_000;
 
@@ -10,6 +13,8 @@ export type SessionStatus = "idle" | "active" | "paused" | "confirming" | "ended
 export interface FocusBlock {
   /** Opcional somente para compatibilidade com evidências legadas. */
   readonly blockId?: string;
+  readonly blockMinutes?: BlockMinutes;
+  readonly startedAt?: number;
   readonly id: number;
   readonly date: string;
   readonly completedAt: number;
@@ -19,6 +24,9 @@ export interface FocusBlock {
 export interface FocusSession {
   /** Opcional somente para compatibilidade com projeções legadas do armazenamento. */
   readonly sessionId?: string;
+  readonly blockMinutes?: BlockMinutes;
+  /** Primeira ativação da sessão na data civil atual. */
+  readonly studyStartedAt?: number;
   readonly status: SessionStatus;
   readonly timeZone: string;
   readonly date: string;
@@ -57,10 +65,13 @@ export function createFocusSession(
   clock: Clock,
   timeZone = "America/Sao_Paulo",
   createId: IdGenerator = generateId,
+  blockMinutes?: BlockMinutes,
 ): IdentifiedFocusSession {
+  if (blockMinutes !== undefined && !isBlockMinutes(blockMinutes)) throw new RangeError("Duração de bloco inválida.");
   const now = readClock(clock);
   return {
     status: "idle", timeZone, date: dateAt(now, timeZone), sessionId: createId(),
+    ...(blockMinutes === undefined ? {} : { blockMinutes }),
     lastObservedAt: now, activeMs: 0, partialMs: 0, blocks: [],
   };
 }
@@ -100,21 +111,25 @@ export function transitionFocusSession(
 
   if (dateChanged || clockReversed) {
     state = {
-      ...state, date, partialMs: dateChanged ? 0 : previous.partialMs,
+      ...state, date,
+      ...(dateChanged && state.blockMinutes !== undefined ? { studyStartedAt: undefined } : {}),
+      partialMs: dateChanged ? 0 : previous.partialMs,
       status: previous.status === "idle" ? "idle" : "paused",
     };
   } else if (state.status === "active") {
     if (elapsed > MAX_INTERRUPTION_MS) {
       state = { ...state, status: "paused" };
     } else {
-      const credited = Math.min(elapsed, BLOCK_MS - state.partialMs);
+      const blockMs = (state.blockMinutes ?? DEFAULT_BLOCK_MINUTES) * 60_000;
+      const credited = Math.min(elapsed, blockMs - state.partialMs);
       state = { ...state, activeMs: state.activeMs + credited, partialMs: state.partialMs + credited };
-      if (state.partialMs === BLOCK_MS) {
+      if (state.partialMs === blockMs) {
         const completedAt = previous.lastObservedAt + credited;
         state = {
           ...state, status: "confirming", partialMs: 0,
           blocks: [...state.blocks, {
             id: state.blocks.length + 1, blockId: createId(), date, completedAt,
+            ...(state.blockMinutes === undefined ? {} : { blockMinutes: state.blockMinutes, startedAt: state.studyStartedAt }),
             deadline: completedAt + CONFIRMATION_MS, confirmedAt: null,
           }],
         };
@@ -153,6 +168,9 @@ export function transitionFocusSession(
       state = { ...state, status: "ended" };
       break;
   }
+  if (state.status === "active" && state.blockMinutes !== undefined && state.studyStartedAt === undefined) {
+    state = { ...state, studyStartedAt: now };
+  }
   return state;
 }
 
@@ -160,12 +178,16 @@ export function transitionFocusSession(
 export function getDailyFocusResults(session: FocusSession): {
   date: string; confirmedBlocks: number; confirmedSeconds: number; meetsTwoBlockRequirement: boolean;
 }[] {
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { confirmedBlocks: number; confirmedSeconds: number }>();
   for (const block of session.blocks) {
-    if (block.confirmedAt !== null) counts.set(block.date, (counts.get(block.date) ?? 0) + 1);
+    if (block.confirmedAt === null) continue;
+    const totals = counts.get(block.date) ?? { confirmedBlocks: 0, confirmedSeconds: 0 };
+    totals.confirmedBlocks++;
+    totals.confirmedSeconds += (block.blockMinutes ?? session.blockMinutes ?? DEFAULT_BLOCK_MINUTES) * 60;
+    counts.set(block.date, totals);
   }
-  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([date, confirmedBlocks]) => ({
-    date, confirmedBlocks, confirmedSeconds: confirmedBlocks * 300,
-    meetsTwoBlockRequirement: confirmedBlocks >= 2,
+  return [...counts].sort(([a], [b]) => a.localeCompare(b)).map(([date, totals]) => ({
+    date, ...totals,
+    meetsTwoBlockRequirement: totals.confirmedBlocks >= DAILY_GOAL_BLOCKS,
   }));
 }

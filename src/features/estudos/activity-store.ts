@@ -1,6 +1,17 @@
+// @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
+import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, isBlockMinutes } from "./daily-goal.ts";
+// @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
+import { CONFIRMATION_MS } from "./focus-session.ts";
+// @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
+import { readDailyGoal } from "./daily-goal-reader.ts";
 import type { FocusBlock, FocusSession } from "./focus-session";
 
 export const ACTIVITY_STORAGE_KEY = "juh:atividades:v1";
+
+export const ACTIVITY_STORAGE_V2_KEY = "juh:atividades:v2";
+
+type Version = 1 | 2;
+const verifiedV2 = new WeakSet<ActivityEvidence>();
 
 export interface ActivityStorage {
   getItem(key: string): string | null;
@@ -15,7 +26,7 @@ export interface ActivityEvidence {
 
 export type ActivityError = "read-failed" | "invalid-data" | "unsupported-version"
   | "invalid-records" | "invalid-input" | "conflict" | "write-failed"
-  | "lock-unavailable" | "lock-failed";
+  | "lock-unavailable" | "lock-failed" | "goal-mismatch";
 
 export interface ActivityResult {
   readonly ok: boolean;
@@ -39,22 +50,28 @@ function validId(value: unknown): value is string {
     && !/[\s\p{Cc}]/u.test(value);
 }
 
-function parseEvidence(value: unknown): ActivityEvidence | null {
+function parseEvidence(value: unknown, version: Version): ActivityEvidence | null {
   if (!object(value) || typeof value.timeZone !== "string" || !object(value.block)) return null;
-  const { id, date, completedAt, deadline, confirmedAt } = value.block;
+  const { id, date, completedAt, deadline, confirmedAt, blockMinutes, startedAt, ...fields } = value.block;
+  if (version === 2 && (!isBlockMinutes(blockMinutes) || !validId(value.sessionId)
+    || !validId(value.block.blockId) || value.timeZone !== DAILY_GOAL_TIME_ZONE
+    || !timestamp(startedAt))) return null;
   if (("sessionId" in value || "blockId" in value.block)
     && (!validId(value.sessionId) || !validId(value.block.blockId))) return null;
   if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1
     || typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith("0000-")
     || !timestamp(completedAt) || !timestamp(deadline) || !timestamp(confirmedAt)
-    || deadline !== completedAt + 60_000 || confirmedAt < completedAt || confirmedAt > deadline) return null;
+    || deadline !== completedAt + CONFIRMATION_MS || confirmedAt < completedAt || confirmedAt > deadline) return null;
   try {
     const formatter = new Intl.DateTimeFormat("en-CA", {
       timeZone: value.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
     });
+    if (version === 2 && (!timestamp(startedAt) || startedAt > completedAt || formatter.format(startedAt) !== date)) return null;
     if (formatter.format(completedAt) !== date || formatter.format(confirmedAt) !== date) return null;
   } catch { return null; }
-  return { ...value, timeZone: value.timeZone, block: { ...value.block, id, date, completedAt, deadline, confirmedAt } };
+  return { ...value, timeZone: value.timeZone, block: { ...fields, id, date, completedAt, deadline, confirmedAt,
+    ...(version === 2 && isBlockMinutes(blockMinutes) && timestamp(startedAt) ? { blockMinutes, startedAt }
+      : {}) } };
 }
 
 // O ID numérico é local e não diferencia cópias da mesma identidade global.
@@ -72,47 +89,94 @@ function unique(records: readonly ActivityEvidence[]): ActivityEvidence[] {
 function conflicting(records: readonly ActivityEvidence[]): boolean {
   const blocks = new Map<string, string>();
   const slots = new Map<string, string>();
+  const starts = new Map<string, number>();
   for (const { sessionId, timeZone, block } of records) {
     if (sessionId === undefined) continue;
     const blockId = block.blockId!;
     const fingerprint = JSON.stringify([sessionId, timeZone, block.date,
-      block.completedAt, block.deadline, block.confirmedAt]);
+      block.completedAt, block.deadline, block.confirmedAt, block.blockMinutes ?? DEFAULT_BLOCK_MINUTES]);
     const slot = JSON.stringify([sessionId, block.id]);
     if ((blocks.has(blockId) && blocks.get(blockId) !== fingerprint)
       || (slots.has(slot) && slots.get(slot) !== blockId)) return true;
+    if (block.blockMinutes !== undefined && block.startedAt !== undefined) {
+      const previous = starts.get(blockId);
+      if (previous !== undefined && previous !== block.startedAt) return true;
+      starts.set(blockId, block.startedAt);
+    }
     blocks.set(blockId, fingerprint);
     slots.set(slot, blockId);
   }
   return false;
 }
 
-function decode(raw: string | null): ActivityResult {
-  if (raw === null) return { ok: true, evidence: [], rejectedRecords: 0 };
+interface History {
+  envelope: Record<string, unknown>;
+  evidence: ActivityEvidence[];
+  rejectedRecords: number;
+}
+
+function failure(error: ActivityError): ActivityResult {
+  return { ok: false, evidence: [], rejectedRecords: 0, error };
+}
+
+function decode(raw: string | null, version: Version): History | ActivityError {
+  if (raw === null) return { envelope: { version, evidence: [] }, evidence: [], rejectedRecords: 0 };
   let data: unknown;
   try { data = JSON.parse(raw); }
-  catch { return { ok: false, evidence: [], rejectedRecords: 0, error: "invalid-data" }; }
-  if (!object(data)) return { ok: false, evidence: [], rejectedRecords: 0, error: "invalid-data" };
-  if (data.version !== 1) return { ok: false, evidence: [], rejectedRecords: 0, error: "unsupported-version" };
-  if (!Array.isArray(data.evidence)) return { ok: false, evidence: [], rejectedRecords: 0, error: "invalid-data" };
+  catch { return "invalid-data"; }
+  if (!object(data)) return "invalid-data";
+  if (data.version !== version) return "unsupported-version";
+  if (!Array.isArray(data.evidence)) return "invalid-data";
   const evidence: ActivityEvidence[] = [];
   let rejectedRecords = 0;
   for (const value of data.evidence) {
-    const record = parseEvidence(value);
+    const record = parseEvidence(value, version);
     if (record) evidence.push(record);
     else rejectedRecords++;
   }
-  // Não escolhe um vencedor nem permite fallback legado em histórico contraditório.
-  // O bruto fica intacto e toda escrita é bloqueada até resolução explícita.
-  if (conflicting(evidence)) return { ok: false, evidence: [],
-    rejectedRecords: data.evidence.length, error: "invalid-records" };
-  return { ok: rejectedRecords === 0, evidence: unique(evidence), rejectedRecords,
-    ...(rejectedRecords > 0 ? { error: "invalid-records" as const } : {}) };
+  return { envelope: data, evidence, rejectedRecords };
 }
 
-/** Não acessa window ao importar; aceita localStorage ou adaptador equivalente. */
+function checkGoals(storage: Pick<ActivityStorage, "getItem">, evidence: readonly ActivityEvidence[]): ActivityError | undefined {
+  const goals = new Map<string, ReturnType<typeof readDailyGoal>>();
+  for (const { block } of evidence) {
+    if (block.blockMinutes === undefined) continue;
+    const result = goals.get(block.date) ?? readDailyGoal(storage, block.date);
+    goals.set(block.date, result);
+    if (!result.ok) return result.error === "invalid-date" ? "invalid-records" : result.error;
+    if (!result.goal.locked || result.goal.date !== block.date || result.goal.blockMinutes !== block.blockMinutes
+      || block.startedAt === undefined || result.goal.lockedAt > block.startedAt) return "goal-mismatch";
+  }
+}
+
+function readSnapshot(storage: Pick<ActivityStorage, "getItem">) {
+  return {
+    1: storage.getItem(ACTIVITY_STORAGE_KEY),
+    2: storage.getItem(ACTIVITY_STORAGE_V2_KEY),
+  };
+}
+
+function inspect(storage: Pick<ActivityStorage, "getItem">, snapshot: ReturnType<typeof readSnapshot>) {
+  const v1 = decode(snapshot[1], 1);
+  const v2 = decode(snapshot[2], 2);
+  if (typeof v1 === "string") return { result: failure(v1) };
+  if (typeof v2 === "string") return { result: failure(v2) };
+  const stored = [...v1.evidence, ...v2.evidence];
+  const rejectedRecords = v1.rejectedRecords + v2.rejectedRecords;
+  if (conflicting(stored)) return { result: { ...failure("invalid-records"),
+    rejectedRecords: stored.length + rejectedRecords } };
+  const goalError = checkGoals(storage, v2.evidence);
+  if (goalError) return { result: failure(goalError) };
+  v2.evidence.forEach(markVerified);
+  const result: ActivityResult = { ok: rejectedRecords === 0, evidence: unique(stored), rejectedRecords,
+    ...(rejectedRecords > 0 ? { error: "invalid-records" as const } : {}) };
+  return { result, stored, histories: { 1: v1, 2: v2 } };
+}
+
+/** As evidências v2 são verificadas contra o armazenamento oficial de metas. */
 export function readActivities(storage: ActivityStorage): ActivityResult {
-  try { return decode(storage.getItem(ACTIVITY_STORAGE_KEY)); }
-  catch { return { ok: false, evidence: [], rejectedRecords: 0, error: "read-failed" }; }
+  try { return inspect(storage, readSnapshot(storage)).result; }
+  catch { return failure("read-failed"); }
 }
 
 /** Nome compartilhado por todos os escritores de atividades da mesma origem. */
@@ -154,55 +218,83 @@ export async function appendActivities(
 // Privada: a interface não pode importar uma gravação sem coordenação.
 // A releitura defensiva continua detectando interferências de escritores antigos.
 function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
-  let raw: string | null;
-  try { raw = storage.getItem(ACTIVITY_STORAGE_KEY); }
-  catch { return { ok: false, evidence: [], rejectedRecords: 0, error: "read-failed" }; }
-  const current = decode(raw);
-  if (!current.ok) return current;
+  // Registra também as chaves consultadas pelo leitor oficial de metas.
+  const observed = new Map<string, string | null>();
+  const trackedStorage = {
+    getItem(key: string) {
+      if (observed.has(key)) return observed.get(key)!;
+      const raw = storage.getItem(key);
+      observed.set(key, raw);
+      return raw;
+    },
+  };
+  let snapshot: ReturnType<typeof readSnapshot>;
+  try { snapshot = readSnapshot(trackedStorage); }
+  catch { return failure("read-failed"); }
+  const { result: current, stored, histories } = inspect(trackedStorage, snapshot);
+  if (!current.ok || !stored || !histories) return current;
+  const invalid = { ...current, ok: false, error: "invalid-input" as const };
   const additions: ActivityEvidence[] = [];
-  if (!Array.isArray(sessions)) return { ...current, ok: false, error: "invalid-input" };
+  if (!Array.isArray(sessions)) return invalid;
   for (const session of sessions) {
-    if (!session || !Array.isArray(session.blocks)) return { ...current, ok: false, error: "invalid-input" };
+    if (!session || !Array.isArray(session.blocks)
+      || (session.blockMinutes !== undefined && !isBlockMinutes(session.blockMinutes))) return invalid;
     const ids = new Set<number>();
     for (const block of session.blocks) {
       // Pendências normais do motor não são evidências persistíveis.
       if (block && block.confirmedAt === null) continue;
+      const version = block?.blockMinutes === undefined && block?.startedAt === undefined ? 1 : 2;
       const record = parseEvidence({ timeZone: session.timeZone,
-        ...("sessionId" in session ? { sessionId: session.sessionId } : {}), block });
-      if (!record || ids.has(record.block.id)) return { ...current, ok: false, error: "invalid-input" };
+        ...("sessionId" in session ? { sessionId: session.sessionId } : {}), block }, version);
+      if (!record || ids.has(record.block.id) || (session.blockMinutes !== undefined
+        && session.blockMinutes !== record.block.blockMinutes)
+        || (version === 2 && record.block.date === session.date && session.studyStartedAt !== undefined
+          && record.block.startedAt !== session.studyStartedAt)) return invalid;
       ids.add(record.block.id);
       additions.push(record);
     }
   }
-  const stored: ActivityEvidence[] = raw === null ? [] : JSON.parse(raw).evidence;
-  if (conflicting([...stored, ...additions])) {
-    return { ...current, ok: false, error: "invalid-input" };
-  }
-  let latest: string | null;
-  try { latest = storage.getItem(ACTIVITY_STORAGE_KEY); }
-  catch { return { ...current, ok: false, error: "read-failed" }; }
-  if (latest !== raw) return { ...decode(latest), ok: false, error: "conflict" };
-  // Acrescenta ao bruto: preserva campos desconhecidos e cópias históricas,
-  // inclusive metadados distintos de registros com a mesma identidade.
-  const envelope = raw === null ? { version: 1, evidence: [] } : JSON.parse(raw);
+  if (conflicting([...stored, ...additions])) return invalid;
+  const goalError = checkGoals(trackedStorage, additions);
+  if (goalError) return { ...current, ok: false, error: goalError };
+
+  try {
+    for (const [key, raw] of observed) {
+      if (storage.getItem(key) !== raw) return { ...readActivities(storage), ok: false, error: "conflict" };
+    }
+  } catch { return { ...current, ok: false, error: "read-failed" }; }
+
   const known = new Set(current.evidence.map(identity));
   const fresh = unique(additions).filter(record => !known.has(identity(record)));
   if (fresh.length === 0) return current;
-  const evidence = unique([...current.evidence, ...fresh]);
-  try { storage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify({ ...envelope,
-    evidence: [...envelope.evidence, ...fresh] })); }
+  const version = fresh[0].block.blockMinutes === undefined ? 1 : 2;
+  // Cada chamada grava uma única chave para evitar sucesso parcial entre versões.
+  if (fresh.some(record => (record.block.blockMinutes === undefined ? 1 : 2) !== version)) return invalid;
+  const { envelope } = histories[version];
+  const key = version === 1 ? ACTIVITY_STORAGE_KEY : ACTIVITY_STORAGE_V2_KEY;
+  try { storage.setItem(key, JSON.stringify({ ...envelope,
+    evidence: [...envelope.evidence as unknown[], ...fresh] })); }
   catch { return { ...current, ok: false, error: "write-failed" }; }
-  return { ok: true, evidence, rejectedRecords: 0 };
+  if (version === 2) fresh.forEach(markVerified);
+  return { ok: true, evidence: unique([...current.evidence, ...fresh]), rejectedRecords: 0 };
 }
 
-/** Projeções de evidências para validateStudyDay; não são sessões retomáveis. */
+function markVerified(record: ActivityEvidence): void {
+  Object.freeze(record.block);
+  Object.freeze(record);
+  verifiedV2.add(record);
+}
+
+/** Projeções de evidências para validateStudyDay; v2 exige a instância verificada pelo armazenamento. */
 export function activitiesToFocusSessions(evidence: readonly ActivityEvidence[]): FocusSession[] {
   return evidence.map(record => {
-    const parsed = parseEvidence(record);
+    const version = record.block?.blockMinutes === undefined && record.block?.startedAt === undefined ? 1 : 2;
+    if (version === 2 && !verifiedV2.has(record)) throw new RangeError("Evidência v2 não verificada");
+    const parsed = parseEvidence(record, version);
     if (!parsed) throw new RangeError("Evidência inválida");
     const { timeZone, block } = parsed;
     return { ...(parsed.sessionId === undefined ? {} : { sessionId: parsed.sessionId }),
       status: "ended", timeZone, date: block.date, lastObservedAt: block.confirmedAt,
-      activeMs: 300_000, partialMs: 0, blocks: [block] };
+      activeMs: (block.blockMinutes ?? DEFAULT_BLOCK_MINUTES) * 60_000, partialMs: 0, blocks: [block] };
   });
 }

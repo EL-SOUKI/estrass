@@ -53,14 +53,22 @@ class Locks implements FocusLockCoordinator {
   }
 }
 class Storage implements ActivityStorage {
-  data: string | null = null;
+  private records = new Map<string, string>();
+  get data() { return this.records.get(ACTIVITY_STORAGE_KEY) ?? null; }
+  set data(value: string | null) {
+    if (value === null) this.records.delete(ACTIVITY_STORAGE_KEY);
+    else this.records.set(ACTIVITY_STORAGE_KEY, value);
+  }
+  failRead = false;
   fail = false;
   writes = 0;
-  getItem(key: string) { assert.equal(key, ACTIVITY_STORAGE_KEY); return this.data; }
+  getItem(key: string) {
+    if (this.failRead) throw new Error("leitura indisponível");
+    return this.records.get(key) ?? null;
+  }
   setItem(key: string, value: string) {
-    assert.equal(key, ACTIVITY_STORAGE_KEY);
     if (this.fail) throw new Error("quota");
-    this.data = value;
+    this.records.set(key, value);
     this.writes++;
   }
 }
@@ -450,4 +458,30 @@ test("falha de liberação é apresentada e impede novo início nesta instância
   await model.start();
   assert.equal(model.getSnapshot().session?.status, "ended");
   await model.dispose();
+});
+
+test("cronômetro legado mantém leitura e gravação de cinco minutos com histórico v2 válido", async () => {
+  const s = setup();
+  const start = Date.parse("2026-11-03T10:00:00Z");
+  const date = "2026-11-03";
+  const v2 = "juh:atividades:v2";
+  const completedAt = start + 600_000;
+  s.storage.setItem("juh:metas-diarias:v1", JSON.stringify({ version: 1,
+    goals: { [date]: { blockMinutes: 10, lockedAt: start } } }));
+  s.storage.setItem(v2, JSON.stringify({ version: 2, evidence: [{ sessionId: "previous-session",
+    timeZone: "America/Sao_Paulo", block: { id: 1, blockId: "previous-block", date, startedAt: start,
+      blockMinutes: 10, completedAt, deadline: completedAt + 60_000, confirmedAt: completedAt } }] }));
+  const before = s.storage.getItem(v2);
+  await appendActivities(s.storage, [confirmedSession(Date.parse("2026-11-04T10:00:00Z"))], s.locks);
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  await s.model.start();
+  s.block();
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().daily?.confirmedSeconds, 600);
+  assert.equal(s.model.getSnapshot().daily?.validated, true);
+  assert.equal(s.storage.getItem(v2), before);
+  await s.model.dispose();
 });

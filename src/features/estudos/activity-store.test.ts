@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { BlockMinutes } from "./daily-goal";
 import type { FocusSession } from "./focus-session";
 import type { ActivityStorage, ActivityLockCoordinator } from "./activity-store";
 
 const storePath = "./activity-store.ts";
 const motorPath = "./focus-session.ts";
 const validatorPath = "./validate-study-day.ts";
-const { ACTIVITY_STORAGE_KEY: key, ACTIVITY_LOCK_NAME, appendActivities: coordinatedAppend, readActivities, activitiesToFocusSessions }:
+const { ACTIVITY_STORAGE_KEY: key, ACTIVITY_STORAGE_V2_KEY: v2Key, ACTIVITY_LOCK_NAME, appendActivities: coordinatedAppend, readActivities, activitiesToFocusSessions }:
   typeof import("./activity-store") = await import(storePath);
 const { createFocusSession, transitionFocusSession }:
   typeof import("./focus-session") = await import(motorPath);
@@ -47,11 +48,11 @@ class MemoryStorage implements ActivityStorage {
   }
 }
 
-function session(start = "2026-11-04T12:00:00Z"): FocusSession {
+function session(start = "2026-11-04T12:00:00Z", minutes?: BlockMinutes): FocusSession {
   let now = Date.parse(start);
-  let state = createFocusSession(() => now);
+  let state = createFocusSession(() => now, undefined, undefined, minutes);
   state = transitionFocusSession(state, { type: "start" }, () => now);
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < (minutes ?? 5) * 2; i++) {
     now += 30_000;
     state = transitionFocusSession(state, { type: "tick" }, () => now);
   }
@@ -72,7 +73,7 @@ test("não lê nem altera calendário legado", async () => {
   storage.data.set("juh:calendario:v1", "registro legado intocado");
   await appendActivities(storage, [session()]);
   assert.equal(storage.data.get("juh:calendario:v1"), "registro legado intocado");
-  assert.ok(storage.reads.every(readKey => readKey === key));
+  assert.ok(storage.reads.every(readKey => readKey === key || readKey === v2Key));
 });
 
 test("deduplica snapshots e IDs alterados entre sessões sem regravar", async () => {
@@ -170,9 +171,9 @@ test("detecta alteração por outra aba entre leituras e não sobrescreve", asyn
   await (await appendActivities(external, [session("2026-11-05T12:00:00Z")]));
   let reads = 0;
   const storage: ActivityStorage = {
-    getItem(key) {
-      if (++reads === 2) base.setItem(key, external.data.get(key)!);
-      return base.getItem(key);
+    getItem(readKey) {
+      if (readKey === key && ++reads === 2) base.setItem(key, external.data.get(key)!);
+      return base.getItem(readKey);
     },
     setItem: (key, value) => base.setItem(key, value),
   };
@@ -186,7 +187,10 @@ test("falha na releitura também bloqueia gravação", async () => {
   const storage = new MemoryStorage();
   let reads = 0;
   const adapter: ActivityStorage = {
-    getItem(key) { if (++reads === 2) throw new Error("falha"); return storage.getItem(key); },
+    getItem(readKey) {
+      if (readKey === key && ++reads === 2) throw new Error("falha");
+      return storage.getItem(readKey);
+    },
     setItem: (key, value) => storage.setItem(key, value),
   };
   assert.equal((await appendActivities(adapter, [session()])).error, "read-failed");
@@ -491,4 +495,281 @@ test("resolve navigator.locks somente na chamada e solicita exclusividade", asyn
     if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
     else Reflect.deleteProperty(globalThis, "navigator");
   }
+});
+
+
+const nodeModule = "node:module";
+const { registerHooks } = await import(nodeModule);
+const goalHooks = registerHooks({
+  resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
+    if (/\/(daily-goal-store|calendar-source|rest-store|calendar-day)\.ts$/.test(context.parentURL ?? "")
+      && specifier.startsWith(".") && !specifier.endsWith(".ts")) {
+      return next(`${specifier}.ts`, context);
+    }
+    return next(specifier, context);
+  },
+});
+const goalPath = "./daily-goal-store.ts";
+const { DAILY_GOAL_STORAGE_KEY: goalKey, selectDailyGoal, lockDailyGoal }:
+  typeof import("./daily-goal-store") = await import(goalPath);
+const calendarPath = "../calendario/calendar-source.ts";
+const dayPath = "../calendario/calendar-day.ts";
+const { readCalendar }: typeof import("../calendario/calendar-source") = await import(calendarPath);
+const { classifyCalendarDay }: typeof import("../calendario/calendar-day") = await import(dayPath);
+goalHooks.deregister();
+
+const goalDate = "2026-11-04";
+const clock = () => Date.parse("2026-11-04T12:00:00Z");
+
+async function prepareGoal(storage: ActivityStorage, blockMinutes: BlockMinutes, coordinator = testLocks) {
+  const options = { clock, coordinator };
+  assert.equal((await selectDailyGoal(storage, goalDate, blockMinutes, options)).ok, true);
+  const result = await lockDailyGoal(storage, goalDate, blockMinutes, options);
+  if (!result.ok) assert.fail(result.error);
+  return result.goal;
+}
+
+test("v2 persiste a duração explícita, projeta blocos para a meta e preserva v1 byte a byte", async () => {
+  const storage = new MemoryStorage();
+  await appendActivities(storage, [session()]);
+  const before = storage.data.get(key);
+  const goal = await prepareGoal(storage, 10);
+  const result = await coordinatedAppend(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], testLocks);
+  assert.equal(result.ok, true);
+  const saved = JSON.parse(storage.data.get(v2Key)!);
+  assert.equal(saved.version, 2);
+  assert.deepEqual(saved.evidence.map((item: { block: { blockMinutes: number } }) => item.block.blockMinutes), [10, 10]);
+  assert.equal(storage.data.get(key), before);
+  assert.deepEqual(readActivities(storage), result);
+  const sessions = activitiesToFocusSessions(result.evidence);
+  assert.deepEqual(validateStudyDay({ date: goalDate, timeZone: "America/Sao_Paulo",
+    now: Date.parse("2026-11-04T14:00:00Z"), goal, sessions }),
+  { date: goalDate, confirmedBlocks: 2, confirmedSeconds: 1200, validated: true });
+});
+
+test("v2 exige meta oficial bloqueada, duração correspondente e bloqueio até o início do estudo", async () => {
+  const storage = new MemoryStorage();
+  const source = session(undefined, 10);
+  const persist = () => coordinatedAppend(storage, [source], testLocks);
+  assert.equal((await persist()).error, "goal-mismatch");
+  await selectDailyGoal(storage, goalDate, 10, { clock, coordinator: testLocks });
+  assert.equal((await persist()).error, "goal-mismatch");
+  storage.data.set(goalKey, JSON.stringify({ version: 1, goals: {
+    [goalDate]: { blockMinutes: 10, lockedAt: clock() + 1 },
+  } }));
+  assert.equal((await persist()).error, "goal-mismatch");
+  storage.data.set(goalKey, JSON.stringify({ version: 1, goals: {
+    [goalDate]: { blockMinutes: 5, lockedAt: clock() },
+  } }));
+  assert.equal((await persist()).error, "goal-mismatch");
+  assert.equal(storage.data.has(v2Key), false);
+  storage.data.set(v2Key, JSON.stringify({ version: 2, evidence: [{
+    timeZone: source.timeZone, sessionId: source.sessionId, block: source.blocks[0],
+  }] }));
+  assert.equal(readActivities(storage).error, "goal-mismatch");
+  assert.deepEqual(readActivities(storage).evidence, []);
+});
+
+test("cópia v1/v2 de cinco minutos conta uma vez e duração contraditória bloqueia leitura e append", async () => {
+  const storage = new MemoryStorage();
+  const source = session();
+  const original = (await appendActivities(storage, [source])).evidence[0];
+  const before = storage.data.get(key);
+  await prepareGoal(storage, 5);
+  const record = { ...original, block: { ...original.block, blockMinutes: 5, startedAt: clock() } };
+  const raw = JSON.stringify({ version: 2, evidence: [record] });
+  storage.data.set(v2Key, raw);
+  assert.equal(readActivities(storage).evidence.length, 1);
+  const conflicting = { ...record, block: { ...record.block, blockMinutes: 10 as const } };
+  assert.equal((await coordinatedAppend(storage, [{ ...source, blocks: [conflicting.block] }],
+    testLocks)).error, "invalid-input");
+  assert.equal(storage.data.get(v2Key), raw);
+  storage.data.set(v2Key, JSON.stringify({ version: 2, evidence: [conflicting] }));
+  assert.equal(readActivities(storage).error, "invalid-records");
+  assert.equal((await coordinatedAppend(storage, [session()], testLocks)).error, "invalid-records");
+  assert.equal(storage.data.get(key), before);
+});
+
+test("corrupção e versões desconhecidas no v2 bloqueiam gravação e preservam o bruto", async () => {
+  for (const [raw, error] of [
+    ["{", "invalid-data"], ['{"version":3,"evidence":[]}', "unsupported-version"],
+    ['{"version":2,"evidence":[{}]}', "invalid-records"],
+  ]) {
+    const storage = new MemoryStorage();
+    storage.data.set(v2Key, raw);
+    assert.equal(readActivities(storage).error, error);
+    assert.equal((await appendActivities(storage, [session()])).error, error);
+    assert.equal(storage.writes, 0);
+    assert.equal(storage.data.get(v2Key), raw);
+  }
+});
+
+test("falhas de leitura de v2 e metas e de escrita v2 permanecem explícitas", async () => {
+  const storage = new MemoryStorage();
+  await prepareGoal(storage, 20);
+  const source = session(undefined, 20);
+  for (const unreadable of [v2Key, goalKey]) {
+    const adapter: ActivityStorage = {
+      getItem(key) {
+        if (key === unreadable) throw new Error("leitura");
+        return storage.getItem(key);
+      },
+      setItem: (key, value) => storage.setItem(key, value),
+    };
+    assert.equal((await coordinatedAppend(adapter, [source], testLocks)).error, "read-failed");
+  }
+  storage.failWrite = true;
+  assert.equal((await coordinatedAppend(storage, [source], testLocks)).error, "write-failed");
+  assert.equal(storage.data.has(v2Key), false);
+  storage.failWrite = false;
+  assert.equal((await coordinatedAppend(storage, [source], testLocks)).ok, true);
+});
+
+test("gravações v2 concorrentes relêem meta e histórico após adquirir a trava compartilhada", async () => {
+  const storage = new MemoryStorage();
+  const locks = new QueuedLocks();
+  await prepareGoal(storage, 15, locks);
+  const sources = [session(undefined, 15), session("2026-11-04T13:00:00Z", 15)];
+  const [first, second] = await Promise.all(sources.map(source => coordinatedAppend(storage, [source], locks)));
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(second.evidence.length, 2);
+  assert.deepEqual(locks.requests, Array(4).fill(ACTIVITY_LOCK_NAME));
+  const saved = JSON.parse(storage.data.get(v2Key)!);
+  saved.extension = { preserved: true };
+  saved.evidence[0].block.future = "preservado";
+  storage.data.set(v2Key, JSON.stringify(saved));
+  assert.equal((await coordinatedAppend(storage, [session("2026-11-04T14:00:00Z", 15)],
+    locks)).ok, true);
+  const latest = JSON.parse(storage.data.get(v2Key)!);
+  assert.deepEqual(latest.extension, saved.extension);
+  assert.deepEqual(latest.evidence.slice(0, 2), saved.evidence);
+});
+
+test("lote com novos registros v1 e v2 é recusado sem gravação parcial", async () => {
+  const storage = new MemoryStorage();
+  await prepareGoal(storage, 10);
+  assert.equal((await coordinatedAppend(storage, [session(), session(undefined, 10)], testLocks)).error, "invalid-input");
+  assert.equal(storage.data.has(key), false);
+  assert.equal(storage.data.has(v2Key), false);
+});
+
+test("projeção v2 recusa registros brutos mesmo com uma marca declarada e aceita o retorno oficial", async () => {
+  const storage = new MemoryStorage();
+  const sources = [session(undefined, 5), session("2026-11-04T13:00:00Z", 5)];
+  const raw = sources.map(source => ({
+    sessionId: source.sessionId, timeZone: source.timeZone,
+    block: { ...source.blocks[0], confirmedAt: source.blocks[0].confirmedAt! }, verified: true,
+  }));
+  storage.data.set(v2Key, JSON.stringify({ version: 2, evidence: raw }));
+  assert.equal(readActivities(storage).error, "goal-mismatch");
+  assert.deepEqual(readActivities(storage).evidence, []);
+  assert.throws(() => activitiesToFocusSessions(raw), /não verificada/);
+  storage.data.set(goalKey, "{");
+  assert.equal(readActivities(storage).error, "invalid-data");
+  storage.data.delete(goalKey);
+  const goal = await prepareGoal(storage, 5);
+  const result = readActivities(storage);
+  assert.equal(result.ok, true);
+  assert.throws(() => activitiesToFocusSessions(result.evidence.map(record => ({ ...record }))), /não verificada/);
+  assert.ok(result.evidence.every(record => Object.isFrozen(record.block) && Object.isFrozen(record)));
+  const validated = validateStudyDay({ date: goalDate, now: clock() + 7_200_000,
+    timeZone: "America/Sao_Paulo", goal, sessions: activitiesToFocusSessions(result.evidence) });
+  assert.equal(validated.validated, true);
+});
+
+test("motor e persistência preservam dez minutos ativos após recuo de vinte segundos", async () => {
+  const storage = new MemoryStorage();
+  await prepareGoal(storage, 10);
+  let now = clock();
+  let state = createFocusSession(() => now, undefined, undefined, 10);
+  state = transitionFocusSession(state, { type: "start" }, () => now);
+  now += 20_000;
+  state = transitionFocusSession(state, { type: "tick" }, () => now);
+  now -= 20_000;
+  state = transitionFocusSession(state, { type: "tick" }, () => now);
+  assert.equal(state.status, "paused");
+  state = transitionFocusSession(state, { type: "resume" }, () => now);
+  for (let tick = 0; tick < 19; tick++) {
+    now += 30_000;
+    state = transitionFocusSession(state, { type: "tick" }, () => now);
+  }
+  now += 10_000;
+  state = transitionFocusSession(state, { type: "confirm", blockId: 1 }, () => now);
+  assert.equal(state.activeMs, 600_000);
+  assert.equal(state.blocks[0].startedAt, clock());
+  assert.equal(state.blocks[0].confirmedAt, clock() + 580_000);
+  assert.equal((await appendActivities(storage, [state])).ok, true);
+  assert.equal(readActivities(storage).evidence[0].block.startedAt, clock());
+});
+
+test("v2 recusa início ausente, fora do dia, após conclusão ou contraditório entre cópias", async () => {
+  const storage = new MemoryStorage();
+  await prepareGoal(storage, 10);
+  const source = session("2026-11-04T13:00:00Z", 10);
+  const block = source.blocks[0];
+  for (const startedAt of [undefined, NaN, clock() - 86_400_000, block.completedAt + 1]) {
+    assert.equal((await appendActivities(storage, [{ ...source, blocks: [{ ...block, startedAt }] }])).error, "invalid-input");
+  }
+  assert.equal((await appendActivities(storage, [source])).ok, true);
+  const raw = storage.data.get(v2Key);
+  assert.equal((await appendActivities(storage, [{ ...source,
+    blocks: [{ ...block, startedAt: block.startedAt! + 1 }] }])).error, "invalid-input");
+  assert.equal(storage.data.get(v2Key), raw);
+});
+
+test("append enfileirado consulta a meta atualizada sob a mesma trava", async () => {
+  const storage = new MemoryStorage();
+  const locks = new QueuedLocks();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const holder = locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" }, () => gate);
+  const options = { clock, coordinator: locks };
+  const selection = selectDailyGoal(storage, goalDate, 15, options);
+  const locking = lockDailyGoal(storage, goalDate, 15, options);
+  const pending = coordinatedAppend(storage, [session(undefined, 10)], locks);
+  await Promise.resolve();
+  assert.deepEqual(storage.reads, []);
+  release();
+  await holder;
+  assert.equal((await selection).ok, true);
+  assert.equal((await locking).ok, true);
+  assert.equal((await pending).error, "goal-mismatch");
+  assert.equal(storage.data.has(v2Key), false);
+  assert.deepEqual(locks.requests, Array(4).fill(ACTIVITY_LOCK_NAME));
+});
+
+test("falha ou mudança na releitura da meta impede gravação sem tocar no v1", async () => {
+  for (const mode of ["read-failed", "conflict"] as const) {
+    const storage = new MemoryStorage();
+    await appendActivities(storage, [session()]);
+    const original = storage.data.get(key);
+    await prepareGoal(storage, 10);
+    let reads = 0;
+    const adapter: ActivityStorage = {
+      getItem(readKey) {
+        if (readKey === goalKey && ++reads === 2) {
+          if (mode === "read-failed") throw new Error("releitura");
+          return null;
+        }
+        return storage.getItem(readKey);
+      },
+      setItem: (writeKey, value) => storage.setItem(writeKey, value),
+    };
+    assert.equal((await appendActivities(adapter, [session(undefined, 10)])).error, mode);
+    assert.equal(storage.data.get(key), original);
+    assert.equal(storage.data.has(v2Key), false);
+  }
+});
+
+test("calendário continua classificando histórico v1 quando outra data tem evidências v2", async () => {
+  const storage = new MemoryStorage();
+  const historical = [session("2026-11-03T10:00:00Z"), session("2026-11-03T11:00:00Z")];
+  assert.equal((await appendActivities(storage, historical)).ok, true);
+  await prepareGoal(storage, 10);
+  assert.equal((await appendActivities(storage, [session(undefined, 10)])).ok, true);
+  const now = clock() + 3_600_000;
+  const calendar = readCalendar(storage, now);
+  assert.equal(calendar.activities.ok, true);
+  assert.equal(classifyCalendarDay({ date: "2026-11-03", now, activities: calendar.activities }).status, "estudou");
 });

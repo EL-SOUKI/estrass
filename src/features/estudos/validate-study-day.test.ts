@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { BlockMinutes } from "./daily-goal";
 import type { FocusBlock, FocusSession } from "./focus-session";
 
 const validatorPath = "./validate-study-day.ts";
@@ -15,14 +16,14 @@ const now = Date.parse("2026-11-04T20:00:00Z");
 
 let nextIdentity = 0;
 
-function session(start = "2026-11-04T12:00:00Z", count = 2): FocusSession {
+function session(start = "2026-11-04T12:00:00Z", count = 2, minutes?: BlockMinutes): FocusSession {
   let time = Date.parse(start);
   const createId = () => `validator-${++nextIdentity}`;
-  let state = createFocusSession(() => time, timeZone, createId);
+  let state = createFocusSession(() => time, timeZone, createId, minutes);
   state = transitionFocusSession(state, { type: "start" }, () => time, createId);
   for (let block = 1; block <= count; block++) {
     if (block > 1) state = transitionFocusSession(state, { type: "resume" }, () => time, createId);
-    for (let tick = 0; tick < 10; tick++) {
+    for (let tick = 0; tick < (minutes ?? 5) * 2; tick++) {
       time += 30_000;
       state = transitionFocusSession(state, { type: "tick" }, () => time, createId);
     }
@@ -252,4 +253,36 @@ test("conjunto misto congelado não é alterado ao resolver conflitos e duplicat
   Object.freeze(input);
   assert.equal(validate(input).confirmedBlocks, 1);
   assert.equal(JSON.stringify(input), before);
+});
+
+
+test("meta explícita só recebe crédito de blocos completos e confirmados da mesma duração", () => {
+  const complete = session(undefined, 2, 25);
+  const v1 = session();
+  const goal = { date, blockMinutes: 25 } as const;
+  const block = complete.blocks[0];
+  assert.equal(validate([complete]).confirmedBlocks, 0);
+  assert.equal(validateStudyDay({ date, sessions: [v1], now, timeZone, goal }).confirmedBlocks, 0);
+  const invalid = { ...complete, activeMs: 3_000_000, blocks: [{ ...block, confirmedAt: null }] };
+  assert.equal(validateStudyDay({ date, sessions: [invalid], now, timeZone, goal }).validated, false);
+  assert.deepEqual(validateStudyDay({ date, sessions: [complete, v1], now, timeZone, goal }),
+    { date, confirmedBlocks: 2, confirmedSeconds: 3000, validated: true });
+});
+
+test("durações válidas mas contraditórias anulam a identidade global em qualquer ordem", () => {
+  const first = session(undefined, 1, 10);
+  const second: FocusSession = { ...first, blockMinutes: 20,
+    blocks: first.blocks.map(block => ({ ...block, blockMinutes: 20 })) };
+  const goal = { date, blockMinutes: 10 } as const;
+  for (const sessions of [[first, second], [second, first]]) {
+    assert.equal(validateStudyDay({ date, sessions, now, timeZone, goal }).confirmedBlocks, 0);
+  }
+});
+
+test("valida data, fuso e duração da meta recebida", () => {
+  const goal = { date, blockMinutes: 10 } as const;
+  assert.throws(() => validateStudyDay({ date, sessions: [], now, timeZone: "UTC", goal }), RangeError);
+  for (const invalid of [{ ...goal, date: "2026-11-05" }, { ...goal, blockMinutes: 35 as BlockMinutes }]) {
+    assert.throws(() => validateStudyDay({ date, sessions: [], now, timeZone, goal: invalid }), RangeError);
+  }
 });

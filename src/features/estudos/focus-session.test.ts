@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { BlockMinutes } from "./daily-goal";
 import type { FocusAction, FocusSession, IdGenerator } from "./focus-session";
 
 const modulePath = "./focus-session.ts";
 const { createFocusSession, transitionFocusSession, getDailyFocusResults }:
   typeof import("./focus-session") = await import(modulePath);
 
-function setup(start = "2026-11-04T12:00:00Z", timeZone = "America/Sao_Paulo", createId?: IdGenerator) {
+function setup(start = "2026-11-04T12:00:00Z", timeZone = "America/Sao_Paulo", createId?: IdGenerator, minutes?: BlockMinutes) {
   let now = Date.parse(start);
   const clock = () => now;
-  let state = createFocusSession(clock, timeZone, createId);
+  let state = createFocusSession(clock, timeZone, createId, minutes);
   return {
     get state() { return state; },
     advance(ms: number) { now += ms; },
     act(action: FocusAction) { state = transitionFocusSession(state, action, clock, createId); return state; },
     block() {
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < (minutes ?? 5) * 2; i++) {
         now += 30_000;
         state = transitionFocusSession(state, { type: "tick" }, clock, createId);
       }
@@ -301,4 +302,87 @@ test("identidades sobrevivem à virada do dia e à regressão do relógio", () =
   assert.equal(s.state.sessionId, sessionId);
   assert.equal(s.state.blocks[0].blockId, blockId);
   assert.equal(s.state.status, "paused");
+});
+
+
+for (const minutes of [5, 10, 15, 20, 25, 30, 40, 45, 50, 60] as const) {
+  test(`conclui dois blocos de ${minutes} minutos no milissegundo exato`, () => {
+    let id = 0;
+    const s = setup(undefined, undefined, () => `custom-${++id}`, minutes);
+    const start = s.state.lastObservedAt;
+    for (const blockId of [1, 2]) {
+      s.act({ type: blockId === 1 ? "start" : "resume" });
+      for (let tick = 0; tick < minutes * 2 - 1; tick++) {
+        s.advance(30_000);
+        s.act({ type: "tick" });
+      }
+      s.advance(29_999);
+      assert.equal(s.act({ type: "tick" }).status, "active");
+      assert.equal(s.state.partialMs, minutes * 60_000 - 1);
+      s.advance(1);
+      assert.equal(s.act({ type: "tick" }).status, "confirming");
+      const block = s.state.blocks[blockId - 1];
+      assert.equal(block.completedAt, start + blockId * minutes * 60_000 + (blockId - 1) * 60_000);
+      assert.equal(block.blockMinutes, minutes);
+      assert.equal(block.blockId, `custom-${blockId + 1}`);
+      s.advance(60_000);
+      s.act({ type: "confirm", blockId });
+      assert.equal(s.state.blocks[blockId - 1].confirmedAt, block.deadline);
+    }
+    assert.equal(s.state.activeMs, 2 * minutes * 60_000);
+    assert.deepEqual(getDailyFocusResults(s.state), [{ date: "2026-11-04", confirmedBlocks: 2,
+      confirmedSeconds: 120 * minutes, meetsTwoBlockRequirement: true }]);
+  });
+}
+
+test("duração padrão e durações inválidas na criação", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.block();
+  assert.equal(s.state.activeMs, 300_000);
+  assert.equal(s.state.blocks[0].blockMinutes, undefined);
+  for (const invalid of [0, 6, 35, 55, 61, -5, 5.5, NaN, Infinity, "5", null]) {
+    assert.throws(() => createFocusSession(() => 0, undefined, undefined, invalid as BlockMinutes), RangeError);
+  }
+});
+
+test("bloco configurado preserva suspensão, pausa, visibilidade e expiração da confirmação", () => {
+  const s = setup(undefined, undefined, undefined, 10);
+  s.act({ type: "start" });
+  s.advance(20_000);
+  s.act({ type: "visibility-lost" });
+  s.advance(90_000);
+  s.act({ type: "resume" });
+  s.advance(30_001);
+  assert.equal(s.act({ type: "tick" }).status, "paused");
+  s.act({ type: "resume" });
+  s.advance(-1);
+  assert.equal(s.act({ type: "tick" }).status, "paused");
+  assert.equal(s.state.partialMs, 20_000);
+  s.act({ type: "resume" });
+  for (let tick = 0; tick < 19; tick++) {
+    s.advance(30_000);
+    s.act({ type: "tick" });
+  }
+  s.advance(10_000);
+  assert.equal(s.act({ type: "tick" }).status, "confirming");
+  s.advance(60_001);
+  s.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.state.blocks[0].confirmedAt, null);
+});
+
+test("virada do dia descarta o parcial e preserva a duração configurada", () => {
+  const s = setup("2026-11-05T02:59:40Z", undefined, undefined, 15);
+  s.act({ type: "start" });
+  s.advance(19_999);
+  s.act({ type: "tick" });
+  s.advance(1);
+  assert.equal(s.act({ type: "tick" }).status, "paused");
+  assert.equal(s.state.partialMs, 0);
+  s.act({ type: "resume" });
+  s.block();
+  assert.equal(s.state.blocks[0].blockMinutes, 15);
+  assert.equal(s.state.blocks[0].date, "2026-11-05");
+  assert.equal(s.state.blocks[0].startedAt, Date.parse("2026-11-05T03:00:00Z"));
+  assert.equal(s.state.activeMs, 919_999);
 });
