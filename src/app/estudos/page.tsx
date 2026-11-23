@@ -20,7 +20,7 @@ export default function StudyPage() {
         <main id="conteudo" tabIndex={-1} className="main-content">
           <p className="eyebrow mb-3">PRESENÇA, UM BLOCO DE CADA VEZ</p>
           <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Seu tempo de estudo</h1>
-          <p className="mb-8 mt-3 max-w-2xl text-sm leading-6 text-stone-600">Reserve cinco minutos para se concentrar. Confirme sua presença ao concluir cada bloco e construa sua constância.</p>
+          <p className="mb-8 mt-3 max-w-2xl text-sm leading-6 text-stone-600">Escolha a duração de cada bloco para se concentrar. Confirme sua presença ao concluir cada bloco e construa sua constância.</p>
           <FocusTimer />
         </main>
       </div>

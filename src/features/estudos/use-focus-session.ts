@@ -5,19 +5,28 @@ import { createFocusController, type FocusController, type FocusView } from "./f
 import { connectFocusRuntime } from "./focus-runtime";
 import { ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY } from "./activity-store";
 import { DAILY_GOAL_STORAGE_KEY } from "./daily-goal-reader";
-import type { BlockMinutes } from "./daily-goal";
+import { dailyGoalDateAt, type BlockMinutes } from "./daily-goal";
+import { readGoalSelection, saveGoalSelection, type DailyGoalSelection } from "./daily-goal-selection";
+
+const storage = {
+  getItem: (key: string) => window.localStorage.getItem(key),
+  setItem: (key: string, value: string) => window.localStorage.setItem(key, value),
+};
 
 export function useFocusSession() {
   const current = useRef<FocusController | null>(null);
   // HTML inicial idêntico no servidor e na hidratação; relógio/storage só no efeito.
-  const [view, setView] = useState<FocusView | null>(null);
+  const [snapshot, setSnapshot] = useState<{ view: FocusView; selection: DailyGoalSelection } | null>(null);
+  const selecting = useRef(false);
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [goalError, setGoalError] = useState<{ date: string; message: string } | null>(null);
   useEffect(() => {
-    const controller = createFocusController({ storage: {
-      getItem: key => window.localStorage.getItem(key),
-      setItem: (key, value) => window.localStorage.setItem(key, value),
-    }, canActivate: () => document.visibilityState === "visible" });
+    const controller = createFocusController({ storage, canActivate: () => document.visibilityState === "visible" });
     current.current = controller;
-    const unsubscribe = controller.subscribe(() => setView(controller.getSnapshot()));
+    const unsubscribe = controller.subscribe(() => {
+      const view = controller.getSnapshot();
+      setSnapshot({ view, selection: readGoalSelection(storage, view.now) });
+    });
     const disconnect = connectFocusRuntime(controller, {
       visible: () => document.visibilityState === "visible",
       everySecond(callback) {
@@ -73,15 +82,46 @@ export function useFocusSession() {
     };
   }, []);
 
-  return { view,
-    async start(minutes?: BlockMinutes) {
+  return { snapshot, savingGoal,
+    goalError: goalError?.date === snapshot?.selection.goal?.date ? goalError?.message ?? "" : "",
+    async selectGoal(minutes: BlockMinutes) {
       const controller = current.current;
-      if (!controller || document.visibilityState !== "visible") return;
-      await controller.start(minutes);
+      const goal = snapshot?.selection.goal;
+      if (!controller || !goal || goal.locked || selecting.current) return;
+      const { acquiring, ending } = controller.getSnapshot();
+      if (acquiring || ending) return;
+      selecting.current = true;
+      setSavingGoal(true);
+      setGoalError(null);
+      try {
+        const message = await saveGoalSelection(storage, goal.date, minutes);
+        if (current.current === controller && message) setGoalError({ date: goal.date, message });
+      } finally {
+        selecting.current = false;
+        setSavingGoal(false);
+        controller.refresh();
+      }
+    },
+    async start() {
+      const controller = current.current;
+      if (!controller || selecting.current || !snapshot?.selection.goal || document.visibilityState !== "visible") return;
+      setGoalError(null);
+      try {
+        if (dailyGoalDateAt(Date.now()) !== snapshot.selection.goal.date) {
+          controller.refresh();
+          return;
+        }
+      } catch {
+        controller.refresh();
+        return;
+      }
+      await controller.start();
       if (document.visibilityState !== "visible") controller.act({ type: "visibility-lost" });
     },
     pause: () => current.current?.act({ type: "pause" }),
-    resume: () => current.current?.act({ type: "resume" }),
+    resume: () => {
+      if (!selecting.current && snapshot?.selection.goal) return current.current?.act({ type: "resume" });
+    },
     confirm() {
       const controller = current.current;
       const block = controller?.getSnapshot().session?.blocks.at(-1);
@@ -89,6 +129,9 @@ export function useFocusSession() {
     },
     end: () => current.current?.end(),
     retry: () => current.current?.save(),
-    refresh: () => current.current?.refresh(),
+    refresh: () => {
+      setGoalError(null);
+      current.current?.refresh();
+    },
   };
 }

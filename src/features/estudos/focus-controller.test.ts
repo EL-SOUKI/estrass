@@ -11,7 +11,7 @@ const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({
   resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-    if (/\/(focus-controller|daily-goal-store|calendar-day|calendar-source|rest-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) {
+    if (/\/(focus-controller|daily-goal-selection|daily-goal-store|calendar-day|calendar-source|rest-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) {
       return next(`${specifier}.ts`, context);
     }
     return next(specifier, context);
@@ -33,6 +33,10 @@ const restPath = "../calendario/rest-store.ts";
 const { DAILY_GOAL_STORAGE_KEY, readDailyGoal, selectDailyGoal }: typeof import("./daily-goal-store") = await import(goalsPath);
 const { classifyCalendarDay, readCalendarActivities }: typeof import("../calendario/calendar-day") = await import(calendarPath);
 const { changeRestPlan }: typeof import("../calendario/rest-store") = await import(restPath);
+const selectionPath = "./daily-goal-selection.ts";
+const durationPath = "./daily-goal.ts";
+const { readGoalSelection, saveGoalSelection }: typeof import("./daily-goal-selection") = await import(selectionPath);
+const { BLOCK_MINUTES, dailyGoalTotalMinutes }: typeof import("./daily-goal") = await import(durationPath);
 hooks.deregister();
 
 function deferred() {
@@ -964,5 +968,151 @@ test("recuos repetidos através da meia-noite preservam o parcial, o início e a
   assert.equal(saved.block.startedAt, start);
   assert.equal(saved.block.completedAt, start + 600_000);
   assert.equal(s.model.getSnapshot().session?.activeMs, 600_000);
+  await s.model.dispose();
+});
+
+test("seletor oferece as durações oficiais e calcula a meta de dois blocos", () => {
+  assert.deepEqual(BLOCK_MINUTES, [5, 10, 15, 20, 25, 30, 40, 45, 50, 60]);
+  assert.deepEqual(BLOCK_MINUTES.map(dailyGoalTotalMinutes), [10, 20, 30, 40, 50, 60, 80, 90, 100, 120]);
+  const s = setup();
+  assert.deepEqual(readGoalSelection(s.storage, s.clock()), { source: "default",
+    goal: { date: TEST_DATE, blockMinutes: 5, locked: false, lockedAt: null } });
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+});
+
+test("seletor relê a duração salva, o cronômetro a bloqueia e recarregar preserva o bloqueio", async () => {
+  const s = setup();
+  const options = { clock: s.clock, coordinator: s.locks };
+  assert.equal(await saveGoalSelection(s.storage, TEST_DATE, 15, options), "");
+  assert.equal(await saveGoalSelection(s.storage, TEST_DATE, 25, options), "");
+  assert.deepEqual(readGoalSelection(s.storage, s.clock()), { source: "stored",
+    goal: { date: TEST_DATE, blockMinutes: 25, locked: false, lockedAt: null } });
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session?.blockMinutes, 25);
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal?.locked, true);
+  const raw = s.storage.getItem(DAILY_GOAL_STORAGE_KEY);
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 10, options), /bloqueada/);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), raw);
+
+  await s.model.dispose();
+  const reloaded = createFocusController({ storage: s.storage, clock: s.clock,
+    control: createFocusControl(s.locks), coordinator: s.locks });
+  reloaded.refresh();
+  assert.equal(readGoalSelection(s.storage, reloaded.getSnapshot().now).goal?.locked, true);
+  await reloaded.start();
+  assert.equal(reloaded.getSnapshot().session?.blockMinutes, 25);
+  await reloaded.dispose();
+});
+
+test("seletor preserva dados diante de falhas de gravação, leitura ou histórico inválido", async () => {
+  const s = setup();
+  const options = { clock: s.clock, coordinator: s.locks };
+  assert.equal(await saveGoalSelection(s.storage, TEST_DATE, 10, options), "");
+  s.storage.fail = true;
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 20, options), /Não foi possível salvar/);
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal?.blockMinutes, 10);
+  s.storage.fail = false;
+  s.storage.failRead = true;
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal, null);
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 20, options), /Não foi possível salvar/);
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session, null);
+  s.storage.failRead = false;
+  s.storage.data = "{corrompido";
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal, null);
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 20, options), /Não foi possível salvar/);
+  assert.equal(s.storage.data, "{corrompido");
+  await s.model.dispose();
+});
+
+test("seletor acompanha eventos de outra aba e atualiza na virada de São Paulo", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  const observing = createFocusController({ storage: s.storage, clock: s.clock });
+  let selection = readGoalSelection(s.storage, s.clock());
+  const unsubscribe = observing.subscribe(() => {
+    selection = readGoalSelection(s.storage, observing.getSnapshot().now);
+  });
+  let history!: () => void;
+  let tick!: () => void;
+  const disconnect = connectFocusRuntime(observing, {
+    visible: () => true,
+    everySecond(callback) { tick = callback; return () => {}; },
+    onVisibility() { return () => {}; },
+    onHistory(callback) { history = callback; return () => {}; },
+  });
+  const options = { clock: s.clock, coordinator: s.locks };
+  assert.equal(await saveGoalSelection(s.storage, TEST_DATE, 20, options), "");
+  history();
+  assert.equal(selection.goal?.blockMinutes, 20);
+  await s.model.start();
+  history();
+  assert.equal(selection.goal?.locked, true);
+  s.advance(1_000);
+  tick();
+  assert.deepEqual(selection, { source: "default",
+    goal: { date: "2026-11-05", blockMinutes: 5, locked: false, lockedAt: null } });
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 15, options), /data mudou/);
+  const previous = readDailyGoal(s.storage, TEST_DATE);
+  assert.ok(previous.ok);
+  assert.equal(previous.goal.blockMinutes, 20);
+  unsubscribe();
+  disconnect();
+  await s.model.dispose();
+});
+
+test("seletor verifica novamente a data após aguardar a gravação", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  const gate = deferred();
+  s.locks.gate = gate.promise;
+  const selecting = saveGoalSelection(s.storage, TEST_DATE, 40, { clock: s.clock, coordinator: s.locks });
+  await s.locks.entered.promise;
+  s.advance(1_000);
+  gate.resolve();
+  assert.match(await selecting, /data mudou/);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+  await s.model.dispose();
+});
+
+test("seletor respeita evidência v1 e apresenta a incompatibilidade sem sobrescrever registros", async () => {
+  const s = setup();
+  const options = { clock: s.clock, coordinator: s.locks };
+  let now = s.clock();
+  let session = createFocusSession(() => now);
+  session = transitionFocusSession(session, { type: "start" }, () => now);
+  for (let i = 0; i < 10; i++) {
+    now += 30_000;
+    session = transitionFocusSession(session, { type: "tick" }, () => now);
+  }
+  session = transitionFocusSession(session, { type: "confirm", blockId: 1 }, () => now);
+  assert.ok((await appendActivities(s.storage, [session], s.locks)).ok);
+  const raw = s.storage.data;
+  assert.match(await saveGoalSelection(s.storage, TEST_DATE, 30, options), /incompatível/);
+  assert.equal(s.storage.data, raw);
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal?.blockMinutes, 5);
+  await s.model.dispose();
+});
+
+test("meta personalizada conta um e dois blocos apenas após persistência", async () => {
+  const s = setup();
+  assert.equal(await saveGoalSelection(s.storage, TEST_DATE, 10, { clock: s.clock, coordinator: s.locks }), "");
+  await s.model.start();
+  s.block(10);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.fail = true;
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.fail = false;
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  await s.model.act({ type: "resume" });
+  s.block(10);
+  s.model.act({ type: "confirm", blockId: 2 });
+  await s.model.save();
+  assert.deepEqual(s.model.getSnapshot().daily, { date: TEST_DATE, confirmedBlocks: 2,
+    confirmedSeconds: 1200, validated: true });
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 2);
   await s.model.dispose();
 });

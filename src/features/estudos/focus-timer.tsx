@@ -1,6 +1,7 @@
 "use client";
 
-import { DEFAULT_BLOCK_MINUTES } from "./daily-goal";
+import { DAILY_GOAL_BLOCKS, DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES } from "./daily-goal";
+import { DailyGoalSelector } from "./daily-goal-selector";
 import { useFocusSession } from "./use-focus-session";
 
 const statusNames = {
@@ -13,8 +14,9 @@ function time(milliseconds: number) {
 }
 
 export function FocusTimer() {
-  const { view, start, pause, resume, confirm, end, retry, refresh } = useFocusSession();
-  if (!view) return <p className="panel p-6" role="status">Preparando seu espaço de foco…</p>;
+  const { snapshot, savingGoal, goalError, selectGoal, start, pause, resume, confirm, end, retry, refresh } = useFocusSession();
+  if (!snapshot) return <p className="panel p-6" role="status">Preparando seu espaço de foco…</p>;
+  const { view, selection } = snapshot;
   const { session, daily, pending, saving, acquiring, ending } = view;
   const status = session?.status ?? "idle";
   const last = session?.blocks.at(-1);
@@ -23,23 +25,24 @@ export function FocusTimer() {
   const timing = session?.confirmationTiming;
   const remainingConfirmationMs = Math.min((last?.deadline ?? view.now) - view.now,
     timing ? timing.deadline - timing.observedAt : Infinity);
-  const minutes = session?.blockMinutes ?? DEFAULT_BLOCK_MINUTES;
-  const blockMs = minutes * 60_000;
-  const progress = confirming ? blockMs : session?.partialMs ?? 0;
-  const confirmed = session?.blocks.filter(block => block.confirmedAt !== null).length ?? 0;
-  const canStart = !view.releaseFailed && !acquiring && !ending && !saving && !pending && (status === "idle" || status === "ended");
+  const currentSession = status === "ended" ? null : session;
+  const minutes = currentSession ? currentSession.blockMinutes ?? DEFAULT_BLOCK_MINUTES : selection.goal?.blockMinutes;
+  const blockMs = (minutes ?? 0) * 60_000;
+  const progress = confirming ? blockMs : currentSession?.partialMs ?? 0;
+  const canStart = !!selection.goal && !savingGoal && !view.releaseFailed && !acquiring && !ending && !saving && !pending
+    && (status === "idle" || status === "ended");
   return (
     <div>
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(280px,1fr)]">
         <section className="panel overflow-hidden" aria-labelledby="focus-title">
           <div className="panel-heading">
-            <h2 id="focus-title">Bloco de foco · {minutes} minutos</h2>
+            <h2 id="focus-title">Bloco de foco{minutes !== undefined && ` · ${minutes} minutos`}</h2>
             <span className="demo-pill" role="status">{acquiring ? "Obtendo controle…" : ending ? "Encerrando…" : statusNames[status]}</span>
           </div>
           <div className="px-5 py-10 text-center sm:px-10">
             <p className="text-xs font-medium uppercase tracking-widest text-stone-500">{confirming ? "Bloco concluído" : "Tempo restante no bloco"}</p>
-            <p className="my-6 font-mono text-7xl font-medium tracking-tighter text-emerald-950 sm:text-8xl" role="timer" aria-label="Tempo restante no bloco">{time(blockMs - progress)}</p>
-            <progress className="h-2 w-full max-w-sm accent-emerald-800" max={blockMs} value={progress} aria-label={`Progresso do bloco de ${minutes} minutos`} />
+            <p className="my-6 font-mono text-7xl font-medium tracking-tighter text-emerald-950 sm:text-8xl" role="timer" aria-label="Tempo restante no bloco">{minutes === undefined ? "—" : time(blockMs - progress)}</p>
+            {minutes !== undefined && <progress className="h-2 w-full max-w-sm accent-emerald-800" max={blockMs} value={progress} aria-label={`Progresso do bloco de ${minutes} minutos`} />}
             <p className="mt-3 text-xs leading-5 text-stone-500">Somente o tempo reconhecido durante o foco entra neste bloco.</p>
             {confirming && last && (
               <div className="mt-7 rounded-xl border border-emerald-200 bg-emerald-50 p-5" aria-labelledby="confirmation-title">
@@ -54,20 +57,20 @@ export function FocusTimer() {
             <div className="mt-7 flex flex-wrap justify-center gap-3" role="group" aria-label="Controles da sessão">
               {(status === "idle" || status === "ended") && <button type="button" className="min-h-11 rounded-lg bg-emerald-900 px-6 py-3 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50" disabled={!canStart} onClick={() => void start()}>{acquiring ? "Obtendo controle…" : status === "ended" ? "Iniciar nova sessão" : "Iniciar sessão"}</button>}
               {status === "active" && <button type="button" className="calendar-control" onClick={pause} disabled={ending}>Pausar</button>}
-              {status === "paused" && <button type="button" className="calendar-control" onClick={resume} disabled={ending || waitingForClock}>Retomar</button>}
+              {status === "paused" && <button type="button" className="calendar-control" onClick={resume} disabled={ending || acquiring || savingGoal || !selection.goal || waitingForClock}>Retomar</button>}
               {(acquiring || (session && status !== "ended")) && <button type="button" className="calendar-control" onClick={() => void end()} disabled={ending}>{acquiring ? "Cancelar início" : "Encerrar sessão"}</button>}
             </div>
-            <p className="mt-6 text-sm text-stone-600">Nesta sessão: <strong>{confirmed} {confirmed === 1 ? "bloco confirmado" : "blocos confirmados"}</strong></p>
-            <p className="mt-2 text-xs text-stone-500">{pending ? `${pending} confirmação(ões) ainda não salva(s).` : confirmed ? "Confirmações desta sessão salvas neste navegador." : "Confirme cada bloco para registrar sua presença."}</p>
           </div>
         </section>
         <aside className="space-y-5" aria-label="Progresso e armazenamento">
           <section className="panel p-6" aria-labelledby="daily-title">
             <p className="eyebrow mb-3">SUA CONSTÂNCIA</p>
             <h2 id="daily-title" className="text-lg font-semibold">Meta diária</h2>
-            <p className="mt-2 text-xs text-stone-500">{daily?.date ?? "Data indisponível"} · America/Sao_Paulo</p>
-            <p className="mt-6 text-4xl font-semibold tracking-tight">{daily ? daily.confirmedBlocks : "—"}<span className="text-base font-normal text-stone-500"> / 2 blocos</span></p>
-            <progress className="mt-4 h-2 w-full accent-emerald-800" value={Math.min(daily?.confirmedBlocks ?? 0, 2)} max={2} aria-label="Blocos salvos para a meta diária" />
+            <p className="mt-2 text-xs text-stone-500">{selection.goal?.date ?? "Data indisponível"} · {DAILY_GOAL_TIME_ZONE}</p>
+            <DailyGoalSelector selection={selection} saving={savingGoal} error={goalError}
+              disabled={savingGoal || acquiring || ending} onSelect={minutes => void selectGoal(minutes)} />
+            <p className="mt-6 text-4xl font-semibold tracking-tight">{daily?.confirmedBlocks ?? "—"}<span className="text-base font-normal text-stone-500"> / {DAILY_GOAL_BLOCKS} blocos salvos</span></p>
+            {daily && <progress className="mt-4 h-2 w-full accent-emerald-800" value={Math.min(daily.confirmedBlocks, DAILY_GOAL_BLOCKS)} max={DAILY_GOAL_BLOCKS} aria-label="Blocos salvos para a meta diária" />}
             <p className="mt-4 text-sm text-stone-600">Tempo confirmado e salvo hoje: <strong>{daily ? time(daily.confirmedSeconds * 1000) : "indisponível"}</strong></p>
             <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{daily?.validated ? "Meta diária atingida! Seu estudo de hoje foi validado." : "Dois blocos confirmados e salvos validam o dia. O histórico deste navegador também conta."}</p>
           </section>
@@ -75,11 +78,11 @@ export function FocusTimer() {
             <h2 id="save-title" className="text-sm font-semibold">Seus registros</h2>
             <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{saving ? "Salvando confirmações… Aguarde antes de sair." : pending ? "Há confirmações apenas na memória desta página. Encerrar a sessão não as descarta, mas sair ou atualizar pode perdê-las." : "Evidências salvas ficam disponíveis neste navegador, mesmo após encerrar a sessão."}</p>
             {pending > 0 && <button type="button" className="calendar-control mt-4" disabled={saving} onClick={() => void retry()}>Tentar salvar novamente</button>}
-            <button type="button" className="calendar-control mt-4" onClick={refresh}>Reler histórico</button>
+            <button type="button" className="calendar-control mt-4" onClick={refresh}>Reler meta e histórico</button>
           </section>
         </aside>
       </div>
-      {(view.controlError || view.storageError) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{view.storageError && <p>{view.storageError}</p>}</div>}
+      {(view.controlError || (selection.goal && view.storageError)) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{selection.goal && view.storageError && <p>{pending ? "Ainda há confirmações para salvar. Tente novamente em Seus registros." : "Não foi possível consultar seus registros."}</p>}</div>}
       <section className="mt-6 max-w-3xl text-xs leading-6 text-stone-600" aria-label="Como funciona">
         <p>Mantenha esta página visível durante o foco. Ao trocar de aba, o foco é pausado; lacunas longas, mudanças de data e regressões do relógio também exigem retomada. A confirmação tem prazo de 60 segundos e nunca é automática.</p>
         <p className="mt-2">Ao sair ou atualizar, o progresso parcial e as confirmações ainda não salvas podem ser perdidos. Não há recuperação de sessões em andamento nesta versão. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>
