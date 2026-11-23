@@ -11,7 +11,7 @@ const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({
   resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-    if (context.parentURL?.endsWith("/focus-controller.ts") && specifier.startsWith("./") && !specifier.endsWith(".ts")) {
+    if (/\/(focus-controller|daily-goal-store|calendar-day|calendar-source|rest-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) {
       return next(`${specifier}.ts`, context);
     }
     return next(specifier, context);
@@ -25,8 +25,14 @@ const lockPath = "./focus-lock.ts";
 const { createFocusController }: typeof import("./focus-controller") = await import(controllerPath);
 const { connectFocusRuntime }: typeof import("./focus-runtime") = await import(runtimePath);
 const { createFocusSession, transitionFocusSession }: typeof import("./focus-session") = await import(motorPath);
-const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY }: typeof import("./activity-store") = await import(storagePath);
+const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("./activity-store") = await import(storagePath);
 const { createFocusControl, FOCUS_LOCK_NAME }: typeof import("./focus-lock") = await import(lockPath);
+const goalsPath = "./daily-goal-store.ts";
+const calendarPath = "../calendario/calendar-day.ts";
+const restPath = "../calendario/rest-store.ts";
+const { DAILY_GOAL_STORAGE_KEY, readDailyGoal, selectDailyGoal }: typeof import("./daily-goal-store") = await import(goalsPath);
+const { classifyCalendarDay, readCalendarActivities }: typeof import("../calendario/calendar-day") = await import(calendarPath);
+const { changeRestPlan }: typeof import("../calendario/rest-store") = await import(restPath);
 hooks.deregister();
 
 function deferred() {
@@ -37,10 +43,12 @@ function deferred() {
 // Exclusão simulada, sem abas reais. Persistências desta integração são seriadas.
 class Locks implements FocusLockCoordinator {
   held = new Set<string>();
+  requests: string[] = [];
   gate?: Promise<void>;
   entered = deferred();
   async request<T>(name: string, options: { mode: "exclusive"; ifAvailable?: true },
     operation: (lock: { name: string } | null) => T | Promise<T>): Promise<T> {
+    this.requests.push(name);
     this.entered.resolve();
     await this.gate;
     if (this.held.has(name)) {
@@ -61,7 +69,7 @@ class Storage implements ActivityStorage {
   }
   failRead = false;
   fail = false;
-  writes = 0;
+  activityWrites = 0;
   getItem(key: string) {
     if (this.failRead) throw new Error("leitura indisponível");
     return this.records.get(key) ?? null;
@@ -69,18 +77,17 @@ class Storage implements ActivityStorage {
   setItem(key: string, value: string) {
     if (this.fail) throw new Error("quota");
     this.records.set(key, value);
-    this.writes++;
+    if (key !== DAILY_GOAL_STORAGE_KEY) this.activityWrites++;
   }
 }
-function setup() {
-  let now = Date.parse("2026-11-04T12:00:00Z");
+function setup(start = "2026-11-04T12:00:00Z") {
+  let now = Date.parse(start);
   const locks = new Locks();
   const storage = new Storage();
   const control = createFocusControl(locks);
-  const model = createFocusController({ storage, control, clock: () => now,
-    persist: sessions => appendActivities(storage, sessions, locks) });
-  return { model, locks, storage, control, advance(ms: number) { now += ms; },
-    block() { for (let i = 0; i < 10; i++) { now += 30_000; model.tick(); } } };
+  const model = createFocusController({ storage, control, coordinator: locks, clock: () => now });
+  return { model, locks, storage, control, clock: () => now, advance(ms: number) { now += ms; },
+    block(minutes = 5) { for (let i = 0; i < minutes * 2; i++) { now += 30_000; model.tick(); } } };
 }
 
 test("início só ocorre após aquisição; cliques repetidos não criam sessões", async () => {
@@ -102,7 +109,7 @@ test("início só ocorre após aquisição; cliques repetidos não criam sessõe
 test("segunda instância recebe recusa explícita e não inicia motor", async () => {
   const s = setup();
   await s.model.start();
-  const other = createFocusController({ storage: s.storage, control: createFocusControl(s.locks) });
+  const other = createFocusController({ storage: s.storage, control: createFocusControl(s.locks), coordinator: s.locks });
   await other.start();
   assert.equal(other.getSnapshot().session, null);
   assert.match(other.getSnapshot().controlError, /Outra aba/);
@@ -154,12 +161,12 @@ test("confirmação exige presença e só credita visualmente o histórico após
   const gate = deferred();
   // Usa relógio explicitamente controlado para completar um bloco real.
   let now = Date.parse("2026-11-04T12:00:00Z");
-  const delayed = createFocusController({ storage: s.storage, control: createFocusControl(s.locks), clock: () => now,
+  const delayed = createFocusController({ storage: s.storage, control: createFocusControl(s.locks), coordinator: s.locks, clock: () => now,
     persist: async sessions => { await gate.promise; return appendActivities(s.storage, sessions, s.locks); } });
   await delayed.start();
   for (let i = 0; i < 10; i++) { now += 30_000; delayed.tick(); }
   assert.equal(delayed.getSnapshot().session?.status, "confirming");
-  assert.equal(s.storage.writes, 0);
+  assert.equal(s.storage.activityWrites, 0);
   assert.equal(delayed.getSnapshot().daily?.confirmedBlocks, 0);
   delayed.act({ type: "confirm", blockId: 1 });
   assert.equal(delayed.getSnapshot().session?.status, "paused");
@@ -193,7 +200,7 @@ test("falha de persistência retém evidência; retry não duplica crédito", as
   s.model.act({ type: "confirm", blockId: 1 });
   await s.model.save();
   assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
-  assert.equal(s.storage.writes, 1);
+  assert.equal(s.storage.activityWrites, 1);
   await s.model.dispose();
 });
 
@@ -206,7 +213,7 @@ test("confirmação expirada não gera evidência nem persistência", async () =
   await s.model.save();
   assert.equal(s.model.getSnapshot().session?.status, "paused");
   assert.equal(s.model.getSnapshot().pending, 0);
-  assert.equal(s.storage.writes, 0);
+  assert.equal(s.storage.activityWrites, 0);
   await s.model.dispose();
 });
 
@@ -286,10 +293,10 @@ test("meta diária inclui evidências históricas e não somente a sessão atual
 
 test("histórico corrompido bloqueia crédito e gravação sem apagar bruto", async () => {
   const s = setup();
+  await s.model.start();
   s.storage.data = "{";
   s.model.refresh();
   assert.equal(s.model.getSnapshot().daily, null);
-  await s.model.start();
   s.block();
   s.model.act({ type: "confirm", blockId: 1 });
   await s.model.save();
@@ -354,7 +361,7 @@ test("montar, limpar e montar novamente não reutiliza controle descartado (Stri
   await first.model.dispose();
   await first.model.start();
   assert.equal(first.model.getSnapshot().session, null);
-  const next = createFocusController({ storage: first.storage, control: createFocusControl(first.locks) });
+  const next = createFocusController({ storage: first.storage, control: createFocusControl(first.locks), coordinator: first.locks });
   await next.start();
   assert.equal(next.getSnapshot().session?.status, "active");
   await next.dispose();
@@ -368,7 +375,7 @@ test("confirmações enquanto gravação está pendente são salvas em sequênci
   let calls = 0;
   let concurrent = 0;
   let maximum = 0;
-  const model = createFocusController({ storage, control: createFocusControl(locks), clock: () => now,
+  const model = createFocusController({ storage, control: createFocusControl(locks), coordinator: locks, clock: () => now,
     persist: async sessions => {
       concurrent++;
       maximum = Math.max(maximum, concurrent);
@@ -402,7 +409,7 @@ test("rejeição inesperada da persistência permite retry e mantém confirmaç�
   const locks = new Locks();
   let now = Date.parse("2026-11-04T12:00:00Z");
   let fail = true;
-  const model = createFocusController({ storage, control: createFocusControl(locks), clock: () => now,
+  const model = createFocusController({ storage, control: createFocusControl(locks), coordinator: locks, clock: () => now,
     persist: sessions => {
       if (fail) return Promise.reject(new Error("indisponível"));
       return appendActivities(storage, sessions, locks);
@@ -416,7 +423,7 @@ test("rejeição inesperada da persistência permite retry e mantém confirmaç�
   fail = false;
   await model.save();
   assert.equal(model.getSnapshot().pending, 0);
-  assert.equal(storage.writes, 1);
+  assert.equal(storage.activityWrites, 1);
   await model.dispose();
 });
 
@@ -426,7 +433,7 @@ test("resultado tardio de gravação após desmontagem não notifica consumidor"
   const gate = deferred();
   let now = Date.parse("2026-11-04T12:00:00Z");
   let notifications = 0;
-  const model = createFocusController({ storage, control: createFocusControl(locks), clock: () => now,
+  const model = createFocusController({ storage, control: createFocusControl(locks), coordinator: locks, clock: () => now,
     persist: async sessions => { await gate.promise; return appendActivities(storage, sessions, locks); } });
   model.subscribe(() => { notifications++; });
   await model.start();
@@ -446,7 +453,7 @@ test("falha de liberação é apresentada e impede novo início nesta instância
   const storage = new Storage();
   const locks = new Locks();
   const control = createFocusControl(locks);
-  const model = createFocusController({ storage, control: {
+  const model = createFocusController({ storage, coordinator: locks, control: {
     acquire: () => control.acquire(),
     dispose: () => control.dispose(),
     async release() { await control.release(); return { ok: false, error: "release-failed" }; },
@@ -483,5 +490,479 @@ test("cronômetro legado mantém leitura e gravação de cinco minutos com hist�
   assert.equal(s.model.getSnapshot().daily?.confirmedSeconds, 600);
   assert.equal(s.model.getSnapshot().daily?.validated, true);
   assert.equal(s.storage.getItem(v2), before);
+  await s.model.dispose();
+});
+
+const TEST_DATE = "2026-11-04";
+
+test("início padrão grava a meta de cinco minutos antes de publicar o motor ativo", async () => {
+  const s = setup();
+  const observed: unknown[] = [];
+  s.model.subscribe(() => {
+    if (s.model.getSnapshot().session?.status === "active") observed.push(readDailyGoal(s.storage, TEST_DATE));
+  });
+  await s.model.start();
+  assert.ok(observed.length > 0);
+  for (const goal of observed) assert.deepEqual(goal, { ok: true, source: "stored",
+    goal: { date: TEST_DATE, blockMinutes: 5, locked: true, lockedAt: s.clock() } });
+  assert.equal(s.model.getSnapshot().session?.blockMinutes ?? 5, 5);
+  s.block();
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.ok(s.storage.getItem(ACTIVITY_STORAGE_KEY));
+  assert.equal(s.storage.getItem(ACTIVITY_STORAGE_V2_KEY), null);
+  await s.model.dispose();
+});
+
+test("duas abas disputam simultaneamente uma meta persistida de dez minutos", async () => {
+  const s = setup();
+  assert.ok((await selectDailyGoal(s.storage, TEST_DATE, 10, { clock: s.clock, coordinator: s.locks })).ok);
+  const other = createFocusController({ storage: s.storage, clock: s.clock,
+    control: createFocusControl(s.locks), coordinator: s.locks });
+  await Promise.all([s.model.start(), other.start()]);
+  const controllers = [s.model, other];
+  assert.equal(controllers.filter(model => model.getSnapshot().session?.blockMinutes === 10).length, 1);
+  assert.equal(controllers.filter(model => /Outra aba/.test(model.getSnapshot().controlError)).length, 1);
+  const official = readDailyGoal(s.storage, TEST_DATE);
+  assert.ok(official.ok && official.goal.locked && official.goal.blockMinutes === 10);
+  await Promise.all(controllers.map(model => model.dispose()));
+});
+
+test("falha ao gravar o bloqueio libera a sessão exclusiva e permite novo início", async () => {
+  const s = setup();
+  assert.ok((await selectDailyGoal(s.storage, TEST_DATE, 10, { clock: s.clock, coordinator: s.locks })).ok);
+  const previous = s.storage.getItem(DAILY_GOAL_STORAGE_KEY);
+  s.storage.fail = true;
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session, null);
+  assert.match(s.model.getSnapshot().controlError, /bloquear.*write-failed/);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), previous);
+  assert.equal(s.locks.held.size, 0);
+  s.storage.fail = false;
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session?.blockMinutes, 10);
+  await s.model.dispose();
+});
+
+test("meia-noite enquanto aguarda a meta impede gravação e início para a data anterior", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  const entered = deferred();
+  const gate = deferred();
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    coordinator: { async request(name, options, operation) {
+      assert.equal(name, ACTIVITY_LOCK_NAME);
+      entered.resolve();
+      await gate.promise;
+      return s.locks.request(name, options, operation);
+    } } });
+  const start = model.start();
+  await entered.promise;
+  s.advance(1_000);
+  gate.resolve();
+  await start;
+  assert.equal(model.getSnapshot().session, null);
+  assert.match(model.getSnapshot().controlError, /data mudou/);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+  assert.equal(s.locks.held.size, 0);
+  await model.start();
+  assert.equal(model.getSnapshot().session?.date, "2026-11-05");
+  await model.dispose();
+});
+
+test("meia-noite entre o bloqueio gravado e a resposta impede que o motor use a meta anterior", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    coordinator: { async request(name, options, operation) {
+      const result = await s.locks.request(name, options, operation);
+      s.advance(1_000);
+      return result;
+    } } });
+  await model.start();
+  assert.equal(model.getSnapshot().session, null);
+  assert.equal(s.locks.held.size, 0);
+  const previous = readDailyGoal(s.storage, TEST_DATE);
+  assert.ok(previous.ok && previous.goal.locked);
+  await model.dispose();
+});
+
+test("cancelamento e desmontagem durante a espera da meta impedem gravação tardia", async () => {
+  for (const action of ["end", "dispose"] as const) {
+    const s = setup();
+    const entered = deferred();
+    const gate = deferred();
+    const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+      coordinator: { async request(name, options, operation) {
+        entered.resolve();
+        await gate.promise;
+        return s.locks.request(name, options, operation);
+      } } });
+    const start = model.start();
+    await entered.promise;
+    await model[action]();
+    gate.resolve();
+    await start;
+    assert.equal(model.getSnapshot().session, null);
+    assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+    assert.equal(s.locks.held.size, 0);
+    await model.dispose();
+  }
+});
+
+test("seleção concorrente entre a leitura e o bloqueio impede início com duração antiga", async () => {
+  const s = setup();
+  const entered = deferred();
+  const gate = deferred();
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    coordinator: { async request(name, options, operation) {
+      entered.resolve();
+      await gate.promise;
+      return s.locks.request(name, options, operation);
+    } } });
+  const start = model.start();
+  await entered.promise;
+  assert.ok((await selectDailyGoal(s.storage, TEST_DATE, 20, { clock: s.clock, coordinator: s.locks })).ok);
+  gate.resolve();
+  await start;
+  assert.equal(model.getSnapshot().session, null);
+  assert.match(model.getSnapshot().controlError, /conflict/);
+  assert.equal(s.locks.held.size, 0);
+  await model.start();
+  assert.equal(model.getSnapshot().session?.blockMinutes, 20);
+  await model.dispose();
+});
+
+test("evidência v1 gravada antes do lock impede selecionar uma meta incompatível", async () => {
+  const s = setup();
+  const entered = deferred();
+  const gate = deferred();
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    coordinator: { async request(name, options, operation) {
+      entered.resolve();
+      await gate.promise;
+      return s.locks.request(name, options, operation);
+    } } });
+  const start = model.start(10);
+  await entered.promise;
+  assert.ok((await appendActivities(s.storage, [confirmedSession(s.clock() - 600_000)], s.locks)).ok);
+  const original = s.storage.getItem(ACTIVITY_STORAGE_KEY);
+  gate.resolve();
+  await start;
+  assert.match(model.getSnapshot().controlError, /incompatível/);
+  assert.equal(model.getSnapshot().session, null);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+  assert.equal(s.storage.getItem(ACTIVITY_STORAGE_KEY), original);
+  await model.start();
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+  await model.dispose();
+});
+
+test("meta corrompida impede início e preserva os dados brutos", async () => {
+  const s = setup();
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, "{");
+  await s.model.start(10);
+  assert.equal(s.model.getSnapshot().session, null);
+  assert.match(s.model.getSnapshot().controlError, /ler a meta/);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), "{");
+  assert.equal(s.locks.held.size, 0);
+  await s.model.dispose();
+});
+
+test("dois blocos de dez minutos sobrevivem a regressão e retry, validam calendário e impedem descanso", async () => {
+  const s = setup();
+  const startedAt = s.clock();
+  await s.model.start(10);
+  const initial = s.model.getSnapshot().session;
+  assert.equal(initial?.blockMinutes, 10);
+  assert.equal(initial?.studyStartedAt, startedAt);
+  s.advance(10_000);
+  s.model.tick();
+  s.advance(-1_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  assert.equal(s.model.getSnapshot().session?.partialMs, 10_000);
+  assert.equal(s.model.getSnapshot().session?.blockMinutes, 10);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  s.advance(1_000);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "active");
+
+  const classify = () => classifyCalendarDay({ date: TEST_DATE, now: s.clock(), activities: readCalendarActivities(s.storage) });
+  s.block(10);
+  s.storage.fail = true;
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.equal(classify().confirmedBlocks, 0);
+  s.storage.fail = false;
+  await s.model.save();
+  assert.equal(classify().confirmedBlocks, 1);
+  assert.equal(classify().status, "andamento");
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "active");
+  s.block(10);
+  s.model.act({ type: "confirm", blockId: 2 });
+  await s.model.save();
+  s.model.act({ type: "confirm", blockId: 2 });
+  await s.model.save();
+  const evidence = readActivities(s.storage).evidence;
+  assert.equal(evidence.length, 2);
+  assert.equal(new Set(evidence.map(record => record.block.blockId)).size, 2);
+  for (const record of evidence) {
+    assert.equal(record.sessionId, initial?.sessionId);
+    assert.equal(record.block.blockMinutes, 10);
+    assert.equal(record.block.startedAt, startedAt);
+  }
+  assert.equal(s.storage.getItem(ACTIVITY_STORAGE_KEY), null);
+  assert.equal(s.storage.activityWrites, 2);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().daily?.validated, true);
+  assert.equal(classify().status, "estudou");
+  assert.equal(classify().confirmedSeconds, 1_200);
+  assert.equal((await changeRestPlan(s.storage, TEST_DATE, "plan", s.clock, s.locks)).error, "studied");
+  await s.model.dispose();
+});
+
+test("retomada após meia-noite bloqueia a meta do novo dia e usa um novo motor", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  await s.model.start(10);
+  const oldId = s.model.getSnapshot().session?.sessionId;
+  s.advance(1_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  assert.ok((await selectDailyGoal(s.storage, "2026-11-05", 25, { clock: s.clock, coordinator: s.locks })).ok);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.date, "2026-11-05");
+  assert.equal(s.model.getSnapshot().session?.blockMinutes, 25);
+  assert.equal(s.model.getSnapshot().session?.studyStartedAt, s.clock());
+  assert.notEqual(s.model.getSnapshot().session?.sessionId, oldId);
+  assert.equal(s.locks.held.has(FOCUS_LOCK_NAME), true);
+  await s.model.dispose();
+});
+
+test("histórico corrompido antes do início impede a sessão e mantém a meta sem gravação", async () => {
+  const s = setup();
+  s.storage.data = "{";
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session, null);
+  assert.match(s.model.getSnapshot().controlError, /verificar o histórico/);
+  assert.equal(s.storage.data, "{");
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+  assert.equal(s.locks.held.size, 0);
+  await s.model.dispose();
+});
+
+test("aba oculta durante o bloqueio de meta não inicia o motor", async () => {
+  const s = setup();
+  const entered = deferred();
+  const gate = deferred();
+  let visible = true;
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    canActivate: () => visible,
+    coordinator: { async request(name, options, operation) {
+      entered.resolve();
+      await gate.promise;
+      return s.locks.request(name, options, operation);
+    } } });
+  const start = model.start();
+  await entered.promise;
+  visible = false;
+  gate.resolve();
+  await start;
+  assert.equal(model.getSnapshot().session, null);
+  assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+  assert.equal(s.locks.held.size, 0);
+  await model.dispose();
+});
+
+test("retry após a virada grava pendências v1 e v2 sem misturar versões na mesma escrita", async () => {
+  const s = setup("2026-11-05T02:54:30Z");
+  const persist = async (sessions: readonly FocusSession[]) => {
+    if (sessions[0].blockMinutes === undefined && rejectV1) {
+      return { ok: false, error: "write-failed" as const, evidence: [], rejectedRecords: 0 };
+    }
+    return appendActivities(s.storage, sessions, s.locks);
+  };
+  let rejectV1 = true;
+  const model = createFocusController({ storage: s.storage, control: s.control, clock: s.clock,
+    coordinator: s.locks, persist });
+  await model.start();
+  for (let tick = 0; tick < 10; tick++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  await model.save();
+  assert.equal(model.getSnapshot().pending, 1);
+  s.advance(30_000);
+  model.tick();
+  assert.ok((await selectDailyGoal(s.storage, "2026-11-05", 10, { clock: s.clock, coordinator: s.locks })).ok);
+  await model.act({ type: "resume" });
+  for (let tick = 0; tick < 20; tick++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  await model.save();
+  assert.equal(model.getSnapshot().pending, 2);
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 0);
+  rejectV1 = false;
+  await model.save();
+  assert.equal(model.getSnapshot().pending, 0);
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(s.storage.activityWrites, 2);
+  assert.equal(readActivities(s.storage).evidence.length, 2);
+  await model.dispose();
+});
+
+test("regressão para antes do início preserva o parcial e só permite confirmação v2 após recuperar o relógio", async () => {
+  const s = setup();
+  const startedAt = s.clock();
+  await s.model.start(10);
+  const sessionId = s.model.getSnapshot().session?.sessionId;
+  for (let i = 0; i < 19; i++) { s.advance(30_000); s.model.tick(); }
+  const recoveryAt = s.clock();
+  s.advance(-1_170_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.clockRecoveryAt, recoveryAt);
+  await s.model.act({ type: "resume" });
+  s.advance(30_000);
+  s.model.tick();
+  s.model.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  assert.equal(s.model.getSnapshot().session?.activeMs, 570_000);
+  assert.equal(s.model.getSnapshot().session?.partialMs, 570_000);
+  assert.deepEqual(s.model.getSnapshot().session?.blocks, []);
+  assert.equal(s.model.getSnapshot().pending, 0);
+
+  s.advance(recoveryAt - s.clock() - 1);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  s.advance(1);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.clockRecoveryAt, undefined);
+  assert.equal(s.model.getSnapshot().session?.activeMs, 570_000);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "active");
+  s.advance(30_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+  s.advance(60_000);
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  const [saved] = readActivities(s.storage).evidence;
+  assert.ok(s.storage.getItem(ACTIVITY_STORAGE_V2_KEY));
+  assert.equal(saved.sessionId, sessionId);
+  assert.equal(saved.block.startedAt, startedAt);
+  assert.equal(saved.block.completedAt, recoveryAt + 30_000);
+  assert.equal(saved.block.confirmedAt, saved.block.deadline);
+  assert.equal(s.model.getSnapshot().session?.activeMs, 600_000);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  await s.model.dispose();
+});
+
+test("cancelamento síncrono na notificação de aquisição não solicita o lock", async () => {
+  const s = setup();
+  let ending: Promise<void> | undefined;
+  const unsubscribe = s.model.subscribe(() => {
+    if (s.model.getSnapshot().acquiring) ending = s.model.end();
+  });
+  await s.model.start();
+  assert.ok(ending);
+  await ending;
+  unsubscribe();
+  assert.deepEqual(s.locks.requests, []);
+  assert.equal(s.model.getSnapshot().session, null);
+  assert.equal(s.locks.held.size, 0);
+  const other = createFocusController({ storage: s.storage, clock: s.clock,
+    control: createFocusControl(s.locks), coordinator: s.locks });
+  await other.start();
+  assert.equal(other.getSnapshot().session?.status, "active");
+  await Promise.all([s.model.dispose(), other.dispose()]);
+});
+
+test("início padrão concilia seleção desbloqueada antiga com a duração v1", async () => {
+  const s = setup();
+  await appendActivities(s.storage, [confirmedSession(s.clock() - 600_000)], s.locks);
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, JSON.stringify({ version: 1,
+    goals: { [TEST_DATE]: { blockMinutes: 10, lockedAt: null } } }));
+  const previous = s.storage.getItem(ACTIVITY_STORAGE_KEY);
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().session?.status, "active");
+  assert.equal(s.model.getSnapshot().session?.blockMinutes ?? 5, 5);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  const officiallyLocked = readDailyGoal(s.storage, TEST_DATE);
+  assert.ok(officiallyLocked.ok && officiallyLocked.goal.locked && officiallyLocked.goal.blockMinutes === 5);
+  assert.equal(s.storage.getItem(ACTIVITY_STORAGE_KEY), previous);
+  await s.model.dispose();
+});
+
+test("confirmação v2 sobrevive ao recuo do relógio e é salva dentro do prazo original", async () => {
+  const s = setup("2026-11-04T12:00:00Z");
+  let monotonic = 0;
+  const model = createFocusController({ storage: s.storage, clock: s.clock,
+    monotonicClock: () => monotonic, coordinator: s.locks, control: s.control });
+  await model.start(10);
+  for (let i = 0; i < 20; i++) {
+    s.advance(30_000);
+    monotonic += 30_000;
+    model.tick();
+  }
+  const completed = model.getSnapshot().session?.blocks[0];
+  assert.ok(completed);
+  assert.equal(model.getSnapshot().session?.status, "confirming");
+  assert.equal(completed.deadline, completed.completedAt + 60_000);
+  s.advance(-1_000);
+  monotonic += 500;
+  model.tick();
+  model.act({ type: "confirm", blockId: 1 });
+  assert.equal(model.getSnapshot().session?.status, "confirming");
+  assert.equal(model.getSnapshot().session?.clockRecoveryAt, completed.completedAt);
+  assert.deepEqual(model.getSnapshot().session?.blocks[0], completed);
+  assert.equal(readActivities(s.storage).evidence.length, 0);
+  s.advance(2_000);
+  monotonic += 500;
+  model.act({ type: "confirm", blockId: 42 });
+  assert.equal(model.getSnapshot().session?.status, "confirming");
+  model.act({ type: "confirm", blockId: 1 });
+  await model.save();
+  model.act({ type: "confirm", blockId: 1 });
+  await model.save();
+  const evidence = readActivities(s.storage).evidence;
+  assert.equal(evidence.length, 1);
+  assert.deepEqual(evidence[0].block, { ...completed, confirmedAt: completed.completedAt + 1_000 });
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(s.storage.activityWrites, 1);
+  await model.dispose();
+});
+
+test("recuos repetidos através da meia-noite preservam o parcial, o início e a identidade v2", async () => {
+  const s = setup("2026-11-05T03:00:00Z");
+  const start = s.clock();
+  await s.model.start(10);
+  const sessionId = s.model.getSnapshot().session?.sessionId;
+  s.advance(30_000);
+  s.model.tick();
+  for (const delta of [-31_000, 15_000, -20_000, 32_000]) {
+    s.advance(delta);
+    s.model.tick();
+    await s.model.act({ type: "resume" });
+    const state = s.model.getSnapshot().session;
+    assert.equal(state?.status, "paused");
+    assert.equal(state?.date, "2026-11-05");
+    assert.equal(state?.clockRecoveryAt, start + 30_000);
+    assert.equal(state?.activeMs, 30_000);
+    assert.equal(state?.partialMs, 30_000);
+    assert.equal(state?.studyStartedAt, start);
+    assert.equal(state?.sessionId, sessionId);
+  }
+  s.advance(start + 30_000 - s.clock());
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "active");
+  for (let i = 0; i < 19; i++) { s.advance(30_000); s.model.tick(); }
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  const [saved] = readActivities(s.storage).evidence;
+  assert.equal(saved.sessionId, sessionId);
+  assert.ok(saved.block.blockId);
+  assert.equal(saved.block.date, "2026-11-05");
+  assert.equal(saved.block.startedAt, start);
+  assert.equal(saved.block.completedAt, start + 600_000);
+  assert.equal(s.model.getSnapshot().session?.activeMs, 600_000);
   await s.model.dispose();
 });

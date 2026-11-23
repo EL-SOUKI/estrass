@@ -1,6 +1,6 @@
-import { ACTIVITY_LOCK_NAME, type ActivityLockCoordinator, type ActivityStorage } from "./activity-store";
+import { ACTIVITY_LOCK_NAME, readActivities, resolveGoalForActivities, type ActivityLockCoordinator, type ActivityStorage } from "./activity-store";
 import {
-  dailyGoalDateAt, defaultDailyGoal, isBlockMinutes, isDailyGoalDate, type BlockMinutes, type DailyGoal,
+  DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, dailyGoalDateAt, defaultDailyGoal, isBlockMinutes, isDailyGoalDate, type BlockMinutes, type DailyGoal,
 } from "./daily-goal";
 
 import { DAILY_GOAL_STORAGE_KEY, readGoalHistory, toDailyGoal, type ReadError } from "./daily-goal-reader";
@@ -8,7 +8,7 @@ import { DAILY_GOAL_STORAGE_KEY, readGoalHistory, toDailyGoal, type ReadError } 
 export { DAILY_GOAL_STORAGE_KEY, readDailyGoal, type DailyGoalReadResult } from "./daily-goal-reader";
 
 type WriteError = ReadError | "invalid-duration" | "invalid-clock" | "past-date" | "future-date"
-  | "clock-reversed" | "locked" | "conflict" | "write-failed" | "lock-unavailable" | "lock-failed";
+  | "clock-reversed" | "locked" | "conflict" | "incompatible-evidence" | "activities-unavailable" | "write-failed" | "lock-unavailable" | "lock-failed";
 
 type Failure<ErrorCode> = { readonly ok: false; readonly error: ErrorCode };
 export type DailyGoalWriteResult = Failure<WriteError>
@@ -51,12 +51,22 @@ async function writeDailyGoal(
 
       const record = goals[date];
       const current = record ? toDailyGoal(date, record) : defaultDailyGoal(date);
-      if (action === "lock" && blockMinutes !== current.blockMinutes) return { ok: false, error: "conflict" };
-      if (current.locked) {
-        return action === "lock" ? { ok: true, goal: current } : { ok: false, error: "locked" };
-      }
-      if (action === "select" && record && blockMinutes === current.blockMinutes) return { ok: true, goal: current };
+      if (action === "select" && current.locked) return { ok: false, error: "locked" };
 
+      const history = readActivities(storage);
+      if (!history.ok) return { ok: false, error: "activities-unavailable" };
+      const effective = resolveGoalForActivities(current, history.evidence);
+      if (action === "lock" && blockMinutes !== effective.blockMinutes) return { ok: false, error: "conflict" };
+      if (history.evidence.some(({ timeZone, block }) => timeZone === DAILY_GOAL_TIME_ZONE
+        && block.date === date && (block.blockMinutes ?? DEFAULT_BLOCK_MINUTES) !== blockMinutes)) {
+        return { ok: false, error: "incompatible-evidence" };
+      }
+      if (current.locked || (action === "select" && record && blockMinutes === current.blockMinutes)) {
+        return { ok: true, goal: current };
+      }
+
+      // Na primeira gravação compatível, uma seleção antiga desbloqueada pode
+      // ser substituída pela duração v1. Leituras preservam o registro bruto.
       const next = { ...record, blockMinutes, lockedAt: action === "lock" ? now : null };
       try {
         storage.setItem(DAILY_GOAL_STORAGE_KEY, JSON.stringify({ ...envelope, goals: { ...goals, [date]: next } }));

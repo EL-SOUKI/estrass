@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ActivityLockCoordinator, ActivityStorage } from "../estudos/activity-store";
+import type { BlockMinutes } from "../estudos/daily-goal";
 import type { FocusSession } from "../estudos/focus-session";
 
 // Resolução somente nos novos módulos para testes nativos com Node 24.
 const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({ resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-  if (/\/(calendar-day|rest-store|calendar-source)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
+  if (/\/(calendar-day|rest-store|calendar-source|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
 const dayPath = "./calendar-day.ts";
@@ -18,10 +19,14 @@ const motorPath = "../estudos/focus-session.ts";
 const streakPath = "../streak/calculate-streak.ts";
 const { classifyCalendarDay, studyDate }: typeof import("./calendar-day") = await import(dayPath);
 const { changeRestPlan, readRestPlans, REST_STORAGE_KEY }: typeof import("./rest-store") = await import(restPath);
-const { readCalendar, connectCalendarSource }: typeof import("./calendar-source") = await import(sourcePath);
-const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
+const { readCalendar, connectCalendarSource, isCalendarStorageChange }: typeof import("./calendar-source") = await import(sourcePath);
+const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
 const { createFocusSession, transitionFocusSession }: typeof import("../estudos/focus-session") = await import(motorPath);
 const { calculateStreak }: typeof import("../streak/calculate-streak") = await import(streakPath);
+const goalPath = "../estudos/daily-goal-store.ts";
+const minutesPath = "../estudos/daily-goal.ts";
+const { selectDailyGoal, lockDailyGoal, DAILY_GOAL_STORAGE_KEY }: typeof import("../estudos/daily-goal-store") = await import(goalPath);
+const { BLOCK_MINUTES }: typeof import("../estudos/daily-goal") = await import(minutesPath);
 hooks.deregister();
 
 const NOW = Date.parse("2026-11-04T15:00:00Z");
@@ -50,11 +55,11 @@ function deferred() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
-function session(start = "2026-11-04T12:00:00Z"): FocusSession {
+function session(start = "2026-11-04T12:00:00Z", minutes?: BlockMinutes): FocusSession {
   let now = Date.parse(start);
-  let state = createFocusSession(() => now);
+  let state = createFocusSession(() => now, undefined, undefined, minutes);
   state = transitionFocusSession(state, { type: "start" }, () => now);
-  for (let i = 0; i < 10; i++) { now += 30_000; state = transitionFocusSession(state, { type: "tick" }, () => now); }
+  for (let i = 0; i < (minutes ?? 5) * 2; i++) { now += 30_000; state = transitionFocusSession(state, { type: "tick" }, () => now); }
   return transitionFocusSession(state, { type: "confirm", blockId: 1 }, () => now);
 }
 function classify(storage: Storage, date = "2026-11-04", now = NOW, commitments: string[] = []) {
@@ -336,4 +341,207 @@ test("campos desconhecidos e eventos antigos são preservados ao acrescentar", a
   const result = JSON.parse(storage.data.get(REST_STORAGE_KEY)!);
   assert.deepEqual(result.events[0], event);
   assert.deepEqual(result.future, [1, 2]);
+});
+
+async function lockGoal(storage: Storage, locks: Locks, date: string, minutes: BlockMinutes) {
+  const clock = () => Date.parse(`${date}T11:00:00Z`);
+  assert.ok((await selectDailyGoal(storage, date, minutes, { clock, coordinator: locks })).ok);
+  assert.ok((await lockDailyGoal(storage, date, minutes, { clock, coordinator: locks })).ok);
+}
+
+test("cada duração oficial exige dois blocos da mesma duração e tem precedência sobre descanso", async () => {
+  for (const minutes of BLOCK_MINUTES) {
+    const storage = new Storage();
+    const locks = new Locks();
+    const date = "2026-11-04";
+    assert.ok((await changeRestPlan(storage, date, "plan", () => Date.parse(`${date}T10:00:00Z`), locks)).ok);
+    await lockGoal(storage, locks, date, minutes);
+    assert.ok((await appendActivities(storage, [session("2026-11-04T12:00:00Z", minutes)], locks)).ok);
+    const partial = classify(storage);
+    assert.equal(partial.confirmedBlocks, 1);
+    assert.equal(partial.validated, false);
+    assert.ok((await appendActivities(storage, [session("2026-11-04T13:00:00Z", minutes)], locks)).ok);
+    const complete = classify(storage);
+    assert.equal(complete.status, "estudou");
+    assert.equal(complete.confirmedSeconds, 120 * minutes);
+    assert.equal(complete.canPlan, false);
+    assert.deepEqual(readRestPlans(storage, NOW).dates, [date]);
+  }
+});
+
+test("evidências v2 sem meta compatível deixam o histórico indisponível e sem crédito", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  await lockGoal(storage, locks, "2026-11-04", 10);
+  assert.ok((await appendActivities(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], locks)).ok);
+  const raw = storage.getItem(ACTIVITY_STORAGE_V2_KEY);
+  storage.data.delete(DAILY_GOAL_STORAGE_KEY);
+  const absent = classify(storage);
+  assert.equal(absent.confirmedBlocks, 0);
+  assert.equal(absent.status, "indisponivel");
+  storage.data.set(DAILY_GOAL_STORAGE_KEY, JSON.stringify({ version: 1, goals: {
+    "2026-11-04": { blockMinutes: 25, lockedAt: Date.parse("2026-11-04T11:00:00Z") },
+  } }));
+  assert.equal(classify(storage).confirmedBlocks, 0);
+  assert.equal(classify(storage).status, "indisponivel");
+  assert.equal(storage.getItem(ACTIVITY_STORAGE_V2_KEY), raw);
+});
+
+test("calendário consulta a meta de cada data e preserva o significado do v1", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  await lockGoal(storage, locks, "2026-11-03", 25);
+  await lockGoal(storage, locks, "2026-11-04", 10);
+  assert.ok((await appendActivities(storage, [session("2026-11-03T12:00:00Z", 25),
+    session("2026-11-03T13:00:00Z", 25), session(undefined, 10)], locks)).ok);
+  assert.ok((await appendActivities(storage, [session("2026-11-02T12:00:00Z"),
+    session("2026-11-02T13:00:00Z"), session("2026-11-04T13:00:00Z")], locks)).ok);
+
+  assert.equal(classify(storage, "2026-11-02").confirmedSeconds, 600);
+  assert.equal(classify(storage, "2026-11-02").status, "estudou");
+  assert.equal(classify(storage, "2026-11-03").confirmedSeconds, 3_000);
+  assert.equal(classify(storage, "2026-11-03").status, "estudou");
+  assert.equal(classify(storage, "2026-11-04").confirmedSeconds, 600);
+  assert.equal(classify(storage, "2026-11-04").status, "andamento");
+});
+
+test("falha na leitura da meta protege histórico v1 e impede gravação de descanso", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  assert.ok((await appendActivities(storage, [session(), session("2026-11-04T13:00:00Z")], locks)).ok);
+  const raw = storage.getItem(ACTIVITY_STORAGE_KEY);
+  const date = "2026-11-04";
+  storage.failRead = DAILY_GOAL_STORAGE_KEY;
+  assert.equal(classify(storage).status, "indisponivel");
+  assert.equal((await changeRestPlan(storage, date, "plan", () => NOW, locks)).error, "activities-unavailable");
+  assert.equal(storage.getItem(ACTIVITY_STORAGE_KEY), raw);
+  assert.equal(storage.getItem(REST_STORAGE_KEY), null);
+  storage.failRead = undefined;
+  assert.equal(classify(storage).status, "estudou");
+});
+
+test("descanso verifica meta e evidências v2 confirmadas por escritores anteriores na fila", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const date = "2026-11-04";
+  const clock = () => Date.parse(`${date}T11:00:00Z`);
+  const selected = selectDailyGoal(storage, date, 10, { clock, coordinator: locks });
+  const locked = lockDailyGoal(storage, date, 10, { clock, coordinator: locks });
+  const saved = appendActivities(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], locks);
+  const planned = changeRestPlan(storage, date, "plan", () => NOW, locks);
+  assert.ok((await Promise.all([selected, locked, saved])).every(result => result.ok));
+  assert.equal((await planned).error, "studied");
+  assert.equal(storage.getItem(REST_STORAGE_KEY), null);
+  assert.deepEqual(locks.names, Array(4).fill(ACTIVITY_LOCK_NAME));
+});
+
+test("eventos de outra aba para metas e atividades v2 atualizam a classificação", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const date = "2026-11-04";
+  let onChange!: () => void;
+  const snapshots: ReturnType<typeof readCalendar>[] = [];
+  const disconnect = connectCalendarSource(storage, data => snapshots.push(data), {
+    clock: () => NOW,
+    onChange(callback) { onChange = callback; return () => {}; },
+    onClock() { return () => {}; },
+  });
+  const storageEvent = (key: string | null) => { if (isCalendarStorageChange(key)) onChange(); };
+  const currentDay = () => classifyCalendarDay({ date, now: NOW, activities: snapshots.at(-1)!.activities });
+  assert.equal(currentDay().status, "andamento");
+  storageEvent("outro-recurso");
+  assert.equal(snapshots.length, 1);
+  await lockGoal(storage, locks, date, 10);
+  storageEvent(DAILY_GOAL_STORAGE_KEY);
+  assert.equal(snapshots.length, 2);
+  assert.ok((await appendActivities(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], locks)).ok);
+  storageEvent(ACTIVITY_STORAGE_V2_KEY);
+  assert.equal(currentDay().status, "estudou");
+  for (const key of [ACTIVITY_STORAGE_KEY, REST_STORAGE_KEY, null]) assert.equal(isCalendarStorageChange(key), true);
+  disconnect();
+});
+
+test("seleção oficial preserva v1, inclusive quando a gravação dos blocos está na fila", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const date = "2026-11-04";
+  const options = { clock: () => NOW, coordinator: locks };
+  const first = await appendActivities(storage, [session()], locks);
+  assert.ok(first.ok);
+  const original = storage.getItem(ACTIVITY_STORAGE_KEY);
+  assert.deepEqual(await selectDailyGoal(storage, date, 10, options), { ok: false, error: "incompatible-evidence" });
+  assert.equal(storage.getItem(ACTIVITY_STORAGE_KEY), original);
+  assert.equal(storage.getItem(DAILY_GOAL_STORAGE_KEY), null);
+
+  const second = appendActivities(storage, [session("2026-11-04T13:00:00Z")], locks);
+  const selection = selectDailyGoal(storage, date, 10, options);
+  assert.ok((await second).ok);
+  assert.deepEqual(await selection, { ok: false, error: "incompatible-evidence" });
+  const persisted = storage.getItem(ACTIVITY_STORAGE_KEY);
+  assert.ok((await selectDailyGoal(storage, date, 5, options)).ok);
+  const compatible = storage.getItem(DAILY_GOAL_STORAGE_KEY);
+  assert.deepEqual(await selectDailyGoal(storage, date, 10, options), { ok: false, error: "incompatible-evidence" });
+  assert.equal(storage.getItem(DAILY_GOAL_STORAGE_KEY), compatible);
+  assert.equal(storage.getItem(ACTIVITY_STORAGE_KEY), persisted);
+  assert.equal(classify(storage).status, "estudou");
+  assert.equal((await changeRestPlan(storage, date, "plan", options.clock, locks)).error, "studied");
+});
+
+test("seleção desbloqueada anterior à gravação v1 cede ao histórico sem reescrita na leitura", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const date = "2026-11-04";
+  const clock = () => NOW;
+  const selected = selectDailyGoal(storage, date, 10, { clock, coordinator: locks });
+  const saved = appendActivities(storage, [session(), session("2026-11-04T13:00:00Z")], locks);
+  assert.ok((await selected).ok);
+  assert.ok((await saved).ok);
+  const before = [...storage.data];
+  assert.equal(classify(storage).status, "estudou");
+  assert.equal(classify(storage).confirmedSeconds, 600);
+  assert.equal((await changeRestPlan(storage, date, "plan", clock, locks)).error, "studied");
+  assert.deepEqual([...storage.data], before);
+});
+
+test("seleção oficial falha sem escrever quando o histórico está corrompido ou indisponível", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const options = { clock: () => NOW, coordinator: locks };
+  storage.data.set(ACTIVITY_STORAGE_KEY, "{");
+  assert.deepEqual(await selectDailyGoal(storage, "2026-11-04", 10, options), { ok: false, error: "activities-unavailable" });
+  storage.failRead = ACTIVITY_STORAGE_KEY;
+  assert.deepEqual(await selectDailyGoal(storage, "2026-11-04", 5, options), { ok: false, error: "activities-unavailable" });
+  assert.deepEqual([...storage.data], [[ACTIVITY_STORAGE_KEY, "{"]]);
+  assert.deepEqual(storage.writes, []);
+});
+
+test("descanso recusa confirmações v1 e v2 à frente do relógio e mantém os registros", async () => {
+  const date = "2026-11-04";
+  const now = Date.parse(`${date}T12:21:00Z`);
+  for (const minutes of [undefined, 10] as const) {
+    const storage = new Storage();
+    const locks = new Locks();
+    if (minutes) await lockGoal(storage, locks, date, minutes);
+    const saved = appendActivities(storage, [session(`${date}T12:00:00Z`, minutes), session(`${date}T12:10:00Z`, minutes)], locks);
+    const planned = changeRestPlan(storage, date, "plan", () => now - 900_000, locks);
+    assert.ok((await saved).ok);
+    assert.equal((await planned).error, "clock-reversed");
+    assert.equal(storage.getItem(REST_STORAGE_KEY), null);
+    assert.equal(classify(storage, date, now).status, "estudou");
+    assert.equal((await changeRestPlan(storage, date, "plan", () => now, locks)).error, "studied");
+    assert.equal(storage.getItem(REST_STORAGE_KEY), null);
+    assert.ok((await changeRestPlan(storage, "2026-11-05", "plan", () => now, locks)).ok);
+  }
+});
+
+test("descanso distingue data futura sem atividade de data aparentemente futura com confirmação persistida", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const first = "2026-11-05";
+  const second = "2026-11-06";
+  assert.ok((await appendActivities(storage, [session(`${first}T12:00:00Z`)], locks)).ok);
+  assert.equal((await changeRestPlan(storage, first, "plan", () => NOW, locks)).error, "clock-reversed");
+  assert.equal(storage.getItem(REST_STORAGE_KEY), null);
+  assert.ok((await changeRestPlan(storage, second, "plan", () => NOW, locks)).ok);
+  assert.deepEqual(readRestPlans(storage, NOW).dates, [second]);
 });

@@ -1,6 +1,13 @@
-import { readActivities, type ActivityStorage } from "../estudos/activity-store";
+import { ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, type ActivityStorage } from "../estudos/activity-store";
+import { DAILY_GOAL_STORAGE_KEY } from "../estudos/daily-goal-reader";
+import { readCalendarActivities } from "./calendar-day";
 import { parseRecords, STORAGE_KEY } from "./records";
-import { readRestPlans } from "./rest-store";
+import { readRestPlans, REST_STORAGE_KEY } from "./rest-store";
+
+export function isCalendarStorageChange(key: string | null): boolean {
+  return key === null || [STORAGE_KEY, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY,
+    DAILY_GOAL_STORAGE_KEY, REST_STORAGE_KEY].includes(key);
+}
 
 export function readCalendar(storage: ActivityStorage, now: number) {
   let legacy: ReturnType<typeof parseRecords> = { records: {}, invalid: false };
@@ -9,7 +16,7 @@ export function readCalendar(storage: ActivityStorage, now: number) {
     legacy = parseRecords(storage.getItem(STORAGE_KEY));
     if (legacy.invalid) legacyError = "O histórico manual contém dados inválidos. O conteúdo original foi mantido intacto.";
   } catch { legacyError = "Não foi possível ler o histórico manual. Nenhum registro antigo foi alterado."; }
-  return { now, activities: readActivities(storage), rest: readRestPlans(storage, now), legacy, legacyError };
+  return { now, activities: readCalendarActivities(storage), rest: readRestPlans(storage, now), legacy, legacyError };
 }
 export type CalendarData = ReturnType<typeof readCalendar>;
 

@@ -31,6 +31,10 @@ export interface FocusSession {
   readonly timeZone: string;
   readonly date: string;
   readonly lastObservedAt: number;
+  /** Limite a alcançar antes de retomar após regressão do relógio. */
+  readonly clockRecoveryAt?: number;
+  /** Relógio monotônico da confirmação. Existe somente durante a sessão. */
+  readonly confirmationTiming?: { readonly deadline: number; readonly observedAt: number };
   readonly activeMs: number;
   readonly partialMs: number;
   readonly blocks: readonly FocusBlock[];
@@ -88,33 +92,42 @@ export function transitionFocusSession(
   action: FocusAction,
   clock: Clock,
   createId?: IdGenerator,
+  monotonicNow?: number,
 ): IdentifiedFocusSession;
 export function transitionFocusSession(
   previous: FocusSession,
   action: FocusAction,
   clock: Clock,
   createId?: IdGenerator,
+  monotonicNow?: number,
 ): FocusSession;
 export function transitionFocusSession(
   previous: FocusSession,
   action: FocusAction,
   clock: Clock,
   createId: IdGenerator = generateId,
+  monotonicNow?: number,
 ): FocusSession {
   if (previous.status === "ended") return previous;
   const now = readClock(clock);
   const elapsed = now - previous.lastObservedAt;
   const date = dateAt(now, previous.timeZone);
   let state: FocusSession = { ...previous, lastObservedAt: now };
-  const dateChanged = date !== previous.date;
   const clockReversed = elapsed < 0;
+  const recoveryAt = clockReversed
+    ? Math.max(previous.lastObservedAt, previous.clockRecoveryAt ?? previous.lastObservedAt)
+    : previous.clockRecoveryAt;
+  const waitingForClock = recoveryAt !== undefined && now < recoveryAt;
+  const dateChanged = !waitingForClock && date !== previous.date;
+  if (recoveryAt !== undefined) state = { ...state, clockRecoveryAt: waitingForClock ? recoveryAt : undefined };
 
-  if (dateChanged || clockReversed) {
+  if (dateChanged || waitingForClock) {
     state = {
-      ...state, date,
+      ...state, date: dateChanged ? date : previous.date,
       ...(dateChanged && state.blockMinutes !== undefined ? { studyStartedAt: undefined } : {}),
       partialMs: dateChanged ? 0 : previous.partialMs,
-      status: previous.status === "idle" ? "idle" : "paused",
+      status: !dateChanged && previous.status === "confirming" ? "confirming"
+        : previous.status === "idle" ? "idle" : "paused",
     };
   } else if (state.status === "active") {
     if (elapsed > MAX_INTERRUPTION_MS) {
@@ -127,6 +140,10 @@ export function transitionFocusSession(
         const completedAt = previous.lastObservedAt + credited;
         state = {
           ...state, status: "confirming", partialMs: 0,
+          ...(monotonicNow !== undefined && Number.isFinite(monotonicNow)
+            ? { confirmationTiming: { deadline: monotonicNow + CONFIRMATION_MS - (now - completedAt),
+              observedAt: monotonicNow } }
+            : {}),
           blocks: [...state.blocks, {
             id: state.blocks.length + 1, blockId: createId(), date, completedAt,
             ...(state.blockMinutes === undefined ? {} : { blockMinutes: state.blockMinutes, startedAt: state.studyStartedAt }),
@@ -138,17 +155,27 @@ export function transitionFocusSession(
   }
 
   const pending = state.blocks.at(-1);
-  if (state.status === "confirming" && pending && now > pending.deadline) {
-    state = { ...state, status: "paused" };
+  if (state.status === "confirming" && pending) {
+    const timing = state.confirmationTiming;
+    // Durante uma regressão, o prazo civil sozinho não comprova a validade.
+    const monotonicExpired = timing
+      ? monotonicNow === undefined || !Number.isFinite(monotonicNow)
+        || monotonicNow < timing.observedAt || monotonicNow > timing.deadline
+      : waitingForClock;
+    if (now > pending.deadline || monotonicExpired) {
+      state = { ...state, status: "paused" };
+    } else if (timing && monotonicNow !== undefined) {
+      state = { ...state, confirmationTiming: { ...timing, observedAt: monotonicNow } };
+    }
   }
 
   switch (action.type) {
     case "start":
-      if (state.status === "idle") state = { ...state, status: "active" };
+      if (state.status === "idle" && !waitingForClock) state = { ...state, status: "active" };
       break;
     case "resume":
       // Uma detecção de interrupção/data exige outra ação para retomar.
-      if (previous.status === "paused" && state.status === "paused" && !dateChanged && !clockReversed) {
+      if (previous.status === "paused" && state.status === "paused" && !dateChanged && !waitingForClock) {
         state = { ...state, status: "active" };
       }
       break;
@@ -157,7 +184,8 @@ export function transitionFocusSession(
       if (state.status === "active") state = { ...state, status: "paused" };
       break;
     case "confirm":
-      if (state.status === "confirming" && pending?.id === action.blockId && pending.confirmedAt === null) {
+      if (!waitingForClock && state.status === "confirming" && pending?.id === action.blockId
+        && pending.confirmedAt === null && now >= pending.completedAt) {
         state = {
           ...state, status: "paused",
           blocks: state.blocks.map(block => block.id === action.blockId ? { ...block, confirmedAt: now } : block),
@@ -170,6 +198,9 @@ export function transitionFocusSession(
   }
   if (state.status === "active" && state.blockMinutes !== undefined && state.studyStartedAt === undefined) {
     state = { ...state, studyStartedAt: now };
+  }
+  if (state.status !== "confirming" && state.confirmationTiming !== undefined) {
+    state = { ...state, confirmationTiming: undefined };
   }
   return state;
 }

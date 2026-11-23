@@ -531,7 +531,7 @@ async function prepareGoal(storage: ActivityStorage, blockMinutes: BlockMinutes,
 
 test("v2 persiste a duração explícita, projeta blocos para a meta e preserva v1 byte a byte", async () => {
   const storage = new MemoryStorage();
-  await appendActivities(storage, [session()]);
+  await appendActivities(storage, [session("2026-11-03T12:00:00Z")]);
   const before = storage.data.get(key);
   const goal = await prepareGoal(storage, 10);
   const result = await coordinatedAppend(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], testLocks);
@@ -667,8 +667,12 @@ test("projeção v2 recusa registros brutos mesmo com uma marca declarada e acei
   assert.throws(() => activitiesToFocusSessions(raw), /não verificada/);
   storage.data.set(goalKey, "{");
   assert.equal(readActivities(storage).error, "invalid-data");
-  storage.data.delete(goalKey);
-  const goal = await prepareGoal(storage, 5);
+  // Restaura a meta oficial original do cenário, sem tentar selecionar
+  // sobre evidências que ainda estão sem uma meta verificável.
+  storage.data.set(goalKey, JSON.stringify({ version: 1, goals: {
+    [goalDate]: { blockMinutes: 5, lockedAt: clock() },
+  } }));
+  const goal = { date: goalDate, blockMinutes: 5 } as const;
   const result = readActivities(storage);
   assert.equal(result.ok, true);
   assert.throws(() => activitiesToFocusSessions(result.evidence.map(record => ({ ...record }))), /não verificada/);
@@ -690,6 +694,10 @@ test("motor e persistência preservam dez minutos ativos após recuo de vinte se
   state = transitionFocusSession(state, { type: "tick" }, () => now);
   assert.equal(state.status, "paused");
   state = transitionFocusSession(state, { type: "resume" }, () => now);
+  assert.equal(state.status, "paused");
+  now += 20_000;
+  state = transitionFocusSession(state, { type: "resume" }, () => now);
+  assert.equal(state.status, "active");
   for (let tick = 0; tick < 19; tick++) {
     now += 30_000;
     state = transitionFocusSession(state, { type: "tick" }, () => now);
@@ -698,7 +706,7 @@ test("motor e persistência preservam dez minutos ativos após recuo de vinte se
   state = transitionFocusSession(state, { type: "confirm", blockId: 1 }, () => now);
   assert.equal(state.activeMs, 600_000);
   assert.equal(state.blocks[0].startedAt, clock());
-  assert.equal(state.blocks[0].confirmedAt, clock() + 580_000);
+  assert.equal(state.blocks[0].confirmedAt, clock() + 600_000);
   assert.equal((await appendActivities(storage, [state])).ok, true);
   assert.equal(readActivities(storage).evidence[0].block.startedAt, clock());
 });
@@ -742,7 +750,7 @@ test("append enfileirado consulta a meta atualizada sob a mesma trava", async ()
 test("falha ou mudança na releitura da meta impede gravação sem tocar no v1", async () => {
   for (const mode of ["read-failed", "conflict"] as const) {
     const storage = new MemoryStorage();
-    await appendActivities(storage, [session()]);
+    await appendActivities(storage, [session("2026-11-03T12:00:00Z")]);
     const original = storage.data.get(key);
     await prepareGoal(storage, 10);
     let reads = 0;

@@ -255,7 +255,7 @@ test("distingue Web Locks indisponível, falha do coordenador e relógio inváli
   assert.deepEqual(storage.writes, []);
 });
 
-test("as operações acessam exclusivamente a nova chave", async () => {
+test("metas consultam o histórico oficial e escrevem exclusivamente na chave de metas", async () => {
   const { storage, options } = setup();
   const historical = new Map([
     ["juh:atividades:v1", '{"version":1,"evidence":[]}'],
@@ -263,13 +263,19 @@ test("as operações acessam exclusivamente a nova chave", async () => {
     ["juh:descansos-planejados:v1", '{"version":1,"events":[]}'],
   ]);
   storage.data = new Map(historical);
+  const reads = new Set<string>();
   const guarded: ActivityStorage = {
-    getItem(key) { assert.equal(key, KEY); return storage.getItem(key); },
+    getItem(key) {
+      assert.ok([KEY, "juh:atividades:v1", "juh:atividades:v2"].includes(key));
+      reads.add(key);
+      return storage.getItem(key);
+    },
     setItem(key, value) { assert.equal(key, KEY); storage.setItem(key, value); },
   };
   assert.equal((await selectDailyGoal(guarded, TODAY, 10, options)).ok, true);
   assert.equal(readDailyGoal(guarded, TODAY).ok, true);
   assert.equal((await lockDailyGoal(guarded, TODAY, 10, options)).ok, true);
+  assert.deepEqual(reads, new Set([KEY, "juh:atividades:v1", "juh:atividades:v2"]));
   for (const [key, raw] of historical) assert.equal(storage.getItem(key), raw);
   assert.deepEqual(storage.writes, [KEY, KEY]);
 });

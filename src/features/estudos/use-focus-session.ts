@@ -3,7 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import { createFocusController, type FocusController, type FocusView } from "./focus-controller";
 import { connectFocusRuntime } from "./focus-runtime";
-import { ACTIVITY_STORAGE_KEY } from "./activity-store";
+import { ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY } from "./activity-store";
+import { DAILY_GOAL_STORAGE_KEY } from "./daily-goal-reader";
+import type { BlockMinutes } from "./daily-goal";
 
 export function useFocusSession() {
   const current = useRef<FocusController | null>(null);
@@ -13,7 +15,7 @@ export function useFocusSession() {
     const controller = createFocusController({ storage: {
       getItem: key => window.localStorage.getItem(key),
       setItem: (key, value) => window.localStorage.setItem(key, value),
-    } });
+    }, canActivate: () => document.visibilityState === "visible" });
     current.current = controller;
     const unsubscribe = controller.subscribe(() => setView(controller.getSnapshot()));
     const disconnect = connectFocusRuntime(controller, {
@@ -28,7 +30,7 @@ export function useFocusSession() {
       },
       onHistory(callback) {
         const listener = (event: StorageEvent) => {
-          if (event.key === ACTIVITY_STORAGE_KEY || event.key === null) callback();
+          if (event.key === null || [ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, DAILY_GOAL_STORAGE_KEY].includes(event.key)) callback();
         };
         window.addEventListener("storage", listener);
         return () => window.removeEventListener("storage", listener);
@@ -72,10 +74,10 @@ export function useFocusSession() {
   }, []);
 
   return { view,
-    async start() {
+    async start(minutes?: BlockMinutes) {
       const controller = current.current;
       if (!controller || document.visibilityState !== "visible") return;
-      await controller.start();
+      await controller.start(minutes);
       if (document.visibilityState !== "visible") controller.act({ type: "visibility-lost" });
     },
     pause: () => current.current?.act({ type: "pause" }),

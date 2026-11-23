@@ -1,6 +1,5 @@
-import { ACTIVITY_LOCK_NAME, activitiesToFocusSessions, readActivities, type ActivityLockCoordinator, type ActivityStorage } from "../estudos/activity-store";
-import { validateStudyDay } from "../estudos/validate-study-day";
-import { CALENDAR_TIME_ZONE, studyDate, validCivilDate } from "./calendar-day";
+import { ACTIVITY_LOCK_NAME, type ActivityLockCoordinator, type ActivityStorage } from "../estudos/activity-store";
+import { CALENDAR_TIME_ZONE, readCalendarActivities, studyDate, validCivilDate, validateCalendarStudy } from "./calendar-day";
 
 /** Nova chave: nunca migra nem reescreve juh:calendario:v1. */
 export const REST_STORAGE_KEY = "juh:descansos-planejados:v1";
@@ -67,10 +66,11 @@ export async function changeRestPlan(storage: ActivityStorage, date: string, act
       if (date < studyDate(now)) return fail("past-date");
       if ((decoded.events!.at(-1)?.at ?? -Infinity) > now) return fail("clock-reversed");
       if (action === "plan") {
-        const activities = readActivities(storage);
+        const activities = readCalendarActivities(storage);
         if (!activities.ok) return fail("activities-unavailable");
-        const day = validateStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE,
-          sessions: activitiesToFocusSessions(activities.evidence) });
+        if (activities.evidence.some(({ timeZone, block }) => timeZone === CALENDAR_TIME_ZONE
+          && block.date === date && block.confirmedAt > now)) return fail("clock-reversed");
+        const day = validateCalendarStudy(date, now, activities);
         if (day.validated) return fail("studied");
       }
       if (current.dates.includes(date) === (action === "plan")) return current;

@@ -359,7 +359,9 @@ test("bloco configurado preserva suspensão, pausa, visibilidade e expiração d
   s.advance(-1);
   assert.equal(s.act({ type: "tick" }).status, "paused");
   assert.equal(s.state.partialMs, 20_000);
-  s.act({ type: "resume" });
+  assert.equal(s.act({ type: "resume" }).status, "paused");
+  s.advance(1);
+  assert.equal(s.act({ type: "resume" }).status, "active");
   for (let tick = 0; tick < 19; tick++) {
     s.advance(30_000);
     s.act({ type: "tick" });
@@ -385,4 +387,63 @@ test("virada do dia descarta o parcial e preserva a duração configurada", () =
   assert.equal(s.state.blocks[0].date, "2026-11-05");
   assert.equal(s.state.blocks[0].startedAt, Date.parse("2026-11-05T03:00:00Z"));
   assert.equal(s.state.activeMs, 919_999);
+});
+
+test("prazo monotônico expira durante recuos repetidos e não é reaberto pela recuperação civil", () => {
+  const s = setup(undefined, undefined, undefined, 10);
+  s.act({ type: "start" });
+  for (let i = 0; i < 19; i++) { s.advance(30_000); s.act({ type: "tick" }); }
+  const completedAt = s.state.lastObservedAt + 30_000;
+  const completed = transitionFocusSession(s.state, { type: "tick" }, () => completedAt, undefined, 600_000);
+  const initial = Object.freeze({ ...completed, blocks: Object.freeze(completed.blocks.map(block => Object.freeze(block))) });
+  const tick = (state: FocusSession, now: number, monotonic: number) =>
+    transitionFocusSession(state, { type: "tick" }, () => now, undefined, monotonic);
+  let state = tick(initial, completedAt - 1_000, 610_000);
+  assert.deepEqual(state, tick(initial, completedAt - 1_000, 610_000));
+  assert.equal(state.status, "confirming");
+  assert.equal(initial.clockRecoveryAt, undefined);
+  state = tick(state, completedAt - 2_000, 650_000);
+  assert.equal(state.confirmationTiming?.deadline, 660_000);
+  assert.strictEqual(state.blocks, initial.blocks);
+  state = tick(state, completedAt - 2_000, 660_001);
+  assert.equal(state.status, "paused");
+  state = transitionFocusSession(state, { type: "confirm", blockId: 1 }, () => completedAt + 1_000, undefined, 661_000);
+  assert.equal(state.blocks[0].confirmedAt, null);
+  assert.deepEqual(getDailyFocusResults(state), []);
+
+  const late = transitionFocusSession(initial, { type: "confirm", blockId: 1 },
+    () => completedAt + 60_001, undefined, 610_000);
+  assert.equal(late.status, "paused");
+  assert.equal(late.blocks[0].confirmedAt, null);
+});
+
+test("regressão sem relógio monotônico confiável não autoriza confirmar", () => {
+  const s = setup();
+  s.act({ type: "start" });
+  s.block();
+  const completedAt = s.state.blocks[0].completedAt;
+  s.advance(-1_000);
+  s.act({ type: "tick" });
+  s.advance(2_000);
+  s.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.state.lastObservedAt, completedAt + 1_000);
+  assert.equal(s.state.blocks[0].confirmedAt, null);
+  assert.deepEqual(getDailyFocusResults(s.state), []);
+});
+
+test("virada legítima encerra confirmação suspensa e o recuo posterior não a reabre", () => {
+  const s = setup("2026-11-05T02:49:59Z", undefined, undefined, 10);
+  s.act({ type: "start" });
+  for (let i = 0; i < 19; i++) { s.advance(30_000); s.act({ type: "tick" }); }
+  const completedAt = s.state.lastObservedAt + 30_000;
+  let state = transitionFocusSession(s.state, { type: "tick" }, () => completedAt, undefined, 600_000);
+  state = transitionFocusSession(state, { type: "tick" }, () => completedAt - 1_000, undefined, 600_500);
+  assert.equal(state.status, "confirming");
+  state = transitionFocusSession(state, { type: "tick" }, () => completedAt + 1_000, undefined, 601_000);
+  assert.equal(state.date, "2026-11-05");
+  assert.equal(state.status, "paused");
+  state = transitionFocusSession(state, { type: "confirm", blockId: 1 }, () => completedAt, undefined, 601_500);
+  assert.equal(state.date, "2026-11-05");
+  assert.equal(state.blocks[0].date, "2026-11-04");
+  assert.equal(state.blocks[0].confirmedAt, null);
 });

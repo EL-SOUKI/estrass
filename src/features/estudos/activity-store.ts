@@ -1,5 +1,5 @@
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
-import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, isBlockMinutes } from "./daily-goal.ts";
+import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, defaultDailyGoal, isBlockMinutes, type DailyGoal } from "./daily-goal.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { CONFIRMATION_MS } from "./focus-session.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
@@ -22,6 +22,13 @@ export interface ActivityEvidence {
   readonly sessionId?: string;
   readonly timeZone: string;
   readonly block: FocusBlock & { readonly confirmedAt: number };
+}
+
+/** Uma seleção desbloqueada antiga não substitui evidências v1 da própria data. */
+export function resolveGoalForActivities(goal: DailyGoal, evidence: readonly ActivityEvidence[]): DailyGoal {
+  if (goal.locked || goal.blockMinutes === DEFAULT_BLOCK_MINUTES) return goal;
+  return evidence.some(({ timeZone, block }) => timeZone === DAILY_GOAL_TIME_ZONE
+    && block.date === goal.date && block.blockMinutes === undefined) ? defaultDailyGoal(goal.date) : goal;
 }
 
 export type ActivityError = "read-failed" | "invalid-data" | "unsupported-version"

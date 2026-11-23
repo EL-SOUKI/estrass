@@ -1,11 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ACTIVITY_STORAGE_KEY, type ActivityStorage } from "../estudos/activity-store";
-import { categories, STORAGE_KEY } from "./records";
+import type { ActivityStorage } from "../estudos/activity-store";
+import { categories } from "./records";
 import { classifyCalendarDay, dayCategories, studyDate } from "./calendar-day";
-import { connectCalendarSource, readCalendar, type CalendarData } from "./calendar-source";
-import { changeRestPlan, REST_STORAGE_KEY } from "./rest-store";
+import { connectCalendarSource, isCalendarStorageChange, readCalendar, type CalendarData } from "./calendar-source";
+import { changeRestPlan } from "./rest-store";
 
 const weekdays = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"];
 // Datas do grid são datas civis, representadas em UTC somente para apresentação.
@@ -42,7 +42,7 @@ export function StudyCalendar() {
       clock: Date.now,
       onChange(callback) {
         const listener = (event: StorageEvent) => {
-          if (event.key === null || [STORAGE_KEY, ACTIVITY_STORAGE_KEY, REST_STORAGE_KEY].includes(event.key)) callback();
+          if (isCalendarStorageChange(event.key)) callback();
         };
         window.addEventListener("storage", listener);
         window.addEventListener("focus", callback);
