@@ -1,12 +1,19 @@
 import { createFocusSession, transitionFocusSession, type Clock, type FocusAction, type FocusSession } from "./focus-session";
 import { createFocusControl, type FocusControl } from "./focus-lock";
-import { activitiesToFocusSessions, enqueuePendingConfirmation, readActivities, recoverPendingConfirmation, resolveGoalForActivities, type ActivityLockCoordinator, type ActivityResult, type ActivityStorage, type PendingConfirmationRecoveryResult } from "./activity-store";
+import { activitiesToFocusSessions, enqueuePendingConfirmation, hasOfficialConfirmation, readActivities, recoverPendingConfirmation, resolveGoalForActivities, type ActivityLockCoordinator, type ActivityResult, type ActivityStorage, type PendingConfirmationRecoveryResult } from "./activity-store";
 import { DAILY_GOAL_TIME_ZONE, dailyGoalDateAt, DEFAULT_BLOCK_MINUTES, type BlockMinutes } from "./daily-goal";
 import { readPendingConfirmations, type PendingConfirmation } from "./pending-confirmations-store";
 import { lockDailyGoal, readDailyGoal, selectDailyGoal } from "./daily-goal-store";
 import { validateStudyDay, type StudyDayResult } from "./validate-study-day";
 
 export const STUDY_TIME_ZONE = DAILY_GOAL_TIME_ZONE;
+type RecoveryFailure = Extract<PendingConfirmationRecoveryResult, { ok: false }>;
+type QueueIssue = Extract<ReturnType<typeof readPendingConfirmations>, { ok: false }>["error"];
+export interface ConfirmationStatus {
+  readonly id: string;
+  readonly state: "saving" | "protected" | "at-risk" | "saved" | "cleanup-pending";
+  readonly failure?: RecoveryFailure["stage"];
+}
 export interface FocusView {
   readonly session: FocusSession | null;
   readonly now: number;
@@ -14,6 +21,9 @@ export interface FocusView {
   readonly ending: boolean;
   readonly saving: boolean;
   readonly pending: number;
+  readonly confirmations: readonly ConfirmationStatus[];
+  readonly queueIssue: QueueIssue | null;
+  readonly historyUnavailable: boolean;
   readonly daily: StudyDayResult | null;
   readonly storageError: string;
   readonly controlError: string;
@@ -42,6 +52,7 @@ interface PendingEntry {
   readonly confirmation: PendingConfirmation;
   readonly session: FocusSession;
   staging?: ReturnType<typeof enqueuePendingConfirmation>;
+  protection?: "writing" | "protected" | "failed";
 }
 
 /** Integração sem timers ou DOM. O motor autoriza e o histórico oficial comprova. */
@@ -54,11 +65,49 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   let recoveryJob: Promise<void> | null = null;
   let persistenceError = "";
   const pending = new Map<string, PendingEntry>();
+  const observed = new Map<string, PendingConfirmation>();
+  const proved = new Set<string>();
+  const failures = new Map<string, RecoveryFailure["stage"]>();
+  let queueIssue: QueueIssue | null = null;
+  const queued = new Map<string, PendingConfirmation>();
   const listeners = new Set<() => void>();
   let view: FocusView = { session: null, now: clock(), acquiring: false, ending: false,
-    saving: false, pending: 0, daily: null, storageError: "", controlError: "", releaseFailed: false };
+    saving: false, pending: 0, confirmations: [], queueIssue: null, historyUnavailable: false,
+    daily: null, storageError: "", controlError: "", releaseFailed: false };
+
+  function confirmationStatuses(): ConfirmationStatus[] {
+    const statuses: ConfirmationStatus[] = [];
+    for (const [id, confirmation] of observed) {
+      const local = pending.get(id);
+      const stored = queued.get(id);
+      const inQueue = stored !== undefined && sameQueueEntry(stored, confirmation);
+      const failure = failures.get(id);
+      if (proved.has(id)) {
+        const cleanupPending = inQueue || (queueIssue !== null && failure === "cleanup");
+        statuses.push({ id, state: cleanupPending ? "cleanup-pending" : "saved" });
+      } else if (inQueue) {
+        statuses.push({ id, state: "protected", failure });
+      } else if (local) {
+        const state = queueIssue !== null && local.protection === "protected" ? "protected"
+          : local.protection === "writing" ? "saving" : "at-risk";
+        statuses.push({ id, state, failure });
+      }
+    }
+    return statuses;
+  }
+
+  function sameQueueEntry(stored: PendingConfirmation, expected: PendingConfirmation) {
+    const { block, goal } = stored;
+    return stored.sessionId === expected.sessionId && stored.timeZone === expected.timeZone
+      && stored.evidenceVersion === expected.evidenceVersion
+      && goal.date === expected.goal.date && goal.blockMinutes === expected.goal.blockMinutes
+      && goal.lockedAt === expected.goal.lockedAt
+      && (Object.keys(block) as (keyof typeof block)[]).every(key => block[key] === expected.block[key]);
+  }
+
   function update(patch: Partial<FocusView>) {
-    view = { ...view, ...patch, saving: saveJob !== null || recoveryJob !== null, pending: pending.size };
+    view = { ...view, ...patch, saving: saveJob !== null || recoveryJob !== null, pending: pending.size,
+      confirmations: confirmationStatuses(), queueIssue };
     if (!disposed) listeners.forEach(listener => listener());
   }
   function refresh() {
@@ -66,16 +115,42 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     const now = clock();
     let daily: StudyDayResult | null = null;
     let error: string | undefined;
+    const queue = readPendingConfirmations(storage);
+    queueIssue = queue.ok ? null : queue.error;
+    queued.clear();
+    if (queue.ok) {
+      for (const entry of queue.envelope.confirmations) {
+        const id = entry.block.blockId;
+        queued.set(id, entry);
+        const previous = observed.get(id);
+        if (!pending.has(id) && (!previous || !sameQueueEntry(entry, previous))) {
+          observed.set(id, entry);
+          proved.delete(id);
+          failures.delete(id);
+        }
+      }
+    }
+    const result = readActivities(storage);
+    for (const [id, entry] of observed) {
+      if (result.ok) {
+        if (hasOfficialConfirmation(result, entry)) proved.add(id);
+        else proved.delete(id);
+      }
+      if (queue.ok && !queued.has(id) && !saveJob && proved.has(id)) pending.delete(id);
+      if (queue.ok && !queued.has(id) && !pending.has(id) && !proved.has(id) && result.ok) {
+        observed.delete(id);
+        failures.delete(id);
+      }
+    }
     try {
       const date = dailyGoalDateAt(now);
       const goal = readDailyGoal(storage, date);
-      const result = readActivities(storage);
       if (!goal.ok) error = goal.error;
       else if (!result.ok) error = result.error;
       else daily = validateStudyDay({ date, now, timeZone: STUDY_TIME_ZONE,
         sessions: activitiesToFocusSessions(result.evidence), goal: resolveGoalForActivities(goal.goal, result.evidence) });
     } catch { error = "invalid-clock"; }
-    update({ now, daily, storageError: error
+    update({ now, daily, historyUnavailable: error !== undefined, storageError: error
       ? `Não foi possível carregar o histórico (${error}). O progresso diário está indisponível; nenhum dado foi apagado.`
       : persistenceError });
   }
@@ -86,9 +161,25 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     return `Confirmações ainda não salvas (${result.stage}: ${result.error}). Tente salvar novamente antes de sair.`;
   }
 
+  function stage(entry: PendingEntry) {
+    entry.protection = "writing";
+    return enqueuePendingConfirmation(storage, entry.confirmation, coordinator).then(result => {
+      entry.protection = result.ok ? "protected" : "failed";
+      if (!result.ok) failures.set(entry.confirmation.block.blockId, "queue");
+      refresh();
+      return result;
+    });
+  }
+
+  function recordOutcome(id: string, result: PendingConfirmationRecoveryResult) {
+    if (result.ok || result.stage === "cleanup") proved.add(id);
+    if (result.ok) failures.delete(id);
+    else failures.set(id, result.stage);
+  }
+
   async function saveEntry(entry: PendingEntry): Promise<string> {
     const { confirmation } = entry;
-    const staging = await (entry.staging ??= enqueuePendingConfirmation(storage, confirmation, coordinator));
+    const staging = await (entry.staging ??= stage(entry));
     if (!staging.ok) {
       entry.staging = undefined;
       if (staging.error !== "write-failed") {
@@ -103,8 +194,12 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       mode = "verify";
     }
     const result = await recoverPendingConfirmation(storage, { confirmation, mode }, coordinator);
+    recordOutcome(confirmation.block.blockId, result);
     if (result.ok) return "";
-    if (result.stage === "queue" && result.error === "not-found") entry.staging = undefined;
+    if (result.stage === "queue" && result.error === "not-found") {
+      entry.staging = undefined;
+      entry.protection = "failed";
+    }
     const message = failureMessage(result);
     return staging.ok ? message : `${message} Proteção local não comprovada (write-failed).`;
   }
@@ -138,6 +233,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     if (recoveryJob) return recoveryJob;
     if (disposed) return Promise.resolve();
     recoveryJob = Promise.resolve().then(async () => {
+      if (disposed) return;
       const queue = readPendingConfirmations(storage);
       if (!queue.ok) {
         persistenceError = failureMessage({ ...queue, stage: "queue" });
@@ -149,8 +245,11 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         const id = confirmation.block.blockId;
         // save() continua responsável por suas próprias entradas e tentativas.
         if (pending.has(id)) continue;
+        observed.set(id, confirmation);
         const result = await recoverPendingConfirmation(storage, { confirmation, mode: "queued" }, coordinator);
+        recordOutcome(id, result);
         if (!result.ok) errors.push(failureMessage(result));
+        refresh();
       }
       if (errors.length || !pending.size) persistenceError = errors.join(" ");
     }).finally(() => {
@@ -181,8 +280,10 @@ export function createFocusController({ storage, clock = Date.now, control = cre
               startedAt: block.startedAt ?? startedAt, blockMinutes: goal.blockMinutes },
             goal,
           };
-          pending.set(block.blockId, { confirmation, session: { ...next, blocks: [block] },
-            staging: enqueuePendingConfirmation(storage, confirmation, coordinator) });
+          const entry: PendingEntry = { confirmation, session: { ...next, blocks: [block] } };
+          pending.set(block.blockId, entry);
+          observed.set(block.blockId, confirmation);
+          entry.staging = stage(entry);
         }
       }
       update({ session: next, now });

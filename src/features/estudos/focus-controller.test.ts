@@ -25,7 +25,7 @@ const queuePath = "./pending-confirmations-store.ts";
 const { PENDING_CONFIRMATIONS_STORAGE_KEY, readPendingConfirmations }: typeof import("./pending-confirmations-store") = await import(queuePath);
 const lockPath = "./focus-lock.ts";
 const { createFocusController }: typeof import("./focus-controller") = await import(controllerPath);
-const { connectFocusRuntime }: typeof import("./focus-runtime") = await import(runtimePath);
+const { connectFocusRuntime, hasUnsavedFocusProgress, retryFocusConfirmations }: typeof import("./focus-runtime") = await import(runtimePath);
 const { createFocusSession, transitionFocusSession }: typeof import("./focus-session") = await import(motorPath);
 const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("./activity-store") = await import(storagePath);
 const { createFocusControl, FOCUS_LOCK_NAME }: typeof import("./focus-lock") = await import(lockPath);
@@ -1593,4 +1593,322 @@ test("duas instâncias leem a mesma pendência e o lock oficial produz um único
     await model.dispose();
   }
   assert.equal(s.locks.held.size, 0);
+});
+
+function mountStudy(model: ReturnType<typeof createFocusController>) {
+  let storageChanged: (() => void) | undefined;
+  const disconnect = connectFocusRuntime(model, {
+    visible: () => true,
+    everySecond: () => () => {},
+    onVisibility: () => () => {},
+    onHistory(callback) {
+      storageChanged = callback;
+      return () => { storageChanged = undefined; };
+    },
+  });
+  return { disconnect, externalStorageChanged: () => storageChanged?.() };
+}
+
+async function leavePending(s: ReturnType<typeof setup>, minutes: 5 | 10, count = 1) {
+  await s.model.start(minutes);
+  s.storage.beforeWrite = key => {
+    if (key === ACTIVITY_STORAGE_KEY || key === ACTIVITY_STORAGE_V2_KEY) throw new Error("quota");
+  };
+  for (let id = 1; id <= count; id++) {
+    s.block(minutes);
+    s.model.act({ type: "confirm", blockId: id });
+    await s.model.save();
+    if (id < count) await s.model.act({ type: "resume" });
+  }
+  const entries = queued(s.storage);
+  assert.equal(entries.length, count);
+  await s.model.dispose();
+  s.storage.beforeWrite = undefined;
+  return entries;
+}
+
+test("montagem sem pendências apenas lê o estado e preserva a seleção desbloqueada", async () => {
+  const s = setup();
+  const date = readGoalSelection(s.storage, s.clock()).goal!.date;
+  await saveGoalSelection(s.storage, date, 15, { clock: s.clock, coordinator: s.locks });
+  const { length: requests } = s.locks.requests;
+  const page = mountStudy(s.model);
+  assert.equal(s.model.getSnapshot().saving, false);
+  assert.deepEqual(s.model.getSnapshot().confirmations, []);
+  assert.equal(s.model.getSnapshot().queueIssue, null);
+  assert.equal(s.model.getSnapshot().session, null);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.equal(s.locks.requests.length, requests);
+  assert.equal(s.storage.activityWrites, 0);
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal?.blockMinutes, 15);
+  assert.equal(readGoalSelection(s.storage, s.clock()).goal?.locked, false);
+  page.disconnect();
+});
+
+for (const { minutes, nextDay, count } of [
+  { minutes: 5, nextDay: false, count: 1 },
+  { minutes: 10, nextDay: true, count: 1 },
+  { minutes: 10, nextDay: false, count: 2 },
+] as const) {
+  test(`montagem após recarregar recupera ${count} evidência(s) de ${minutes} min ${nextDay ? "do dia anterior" : "do dia atual"}`, async () => {
+    const s = setup("2026-11-05T02:35:00Z");
+    const entries = await leavePending(s, minutes, count);
+    if (nextDay) s.advance(900_000);
+    const originalGoal = s.storage.getItem(DAILY_GOAL_STORAGE_KEY);
+    const requests = s.locks.requests.length;
+    const model = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+    const page = mountStudy(model);
+    assert.equal(model.getSnapshot().saving, true);
+    assert.equal(model.getSnapshot().daily?.confirmedBlocks, 0);
+    assert.deepEqual(model.getSnapshot().confirmations.map(e => e.state), entries.map(() => "protected"));
+    assert.equal(hasUnsavedFocusProgress(model.getSnapshot()), false);
+    await model.recoverPending();
+    const official = readActivities(s.storage).evidence;
+    assert.deepEqual(official.map(e => e.block.blockId), entries.map(e => e.block.blockId));
+    assert.deepEqual(official.map(e => e.block.confirmedAt), entries.map(e => e.block.confirmedAt));
+    assert.deepEqual(official.map(e => e.block.date), entries.map(e => e.block.date));
+    assert.deepEqual(official.map(e => e.timeZone), entries.map(e => e.timeZone));
+    assert.ok(s.storage.getItem(minutes === 5 ? ACTIVITY_STORAGE_KEY : ACTIVITY_STORAGE_V2_KEY));
+    assert.deepEqual(s.locks.requests.slice(requests), entries.map(() => ACTIVITY_LOCK_NAME));
+    assert.deepEqual(model.getSnapshot().confirmations.map(e => e.state), entries.map(() => "saved"));
+    assert.equal(model.getSnapshot().session, null);
+    assert.equal(model.getSnapshot().daily?.confirmedBlocks, nextDay ? 0 : count);
+    assert.equal(readGoalSelection(s.storage, s.clock()).goal?.locked, !nextDay);
+    assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), originalGoal);
+    assert.deepEqual(queued(s.storage), []);
+    page.disconnect();
+  });
+}
+
+test("falha transitória de uma pendência deixa as outras recuperar e só repete por ação manual", async () => {
+  const s = setup();
+  const [first, second] = await leavePending(s, 5, 2);
+  let writes = 0;
+  s.storage.beforeWrite = key => {
+    if (key === ACTIVITY_STORAGE_KEY && ++writes === 1) throw new Error("quota temporária");
+  };
+  const model = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const page = mountStudy(model);
+  await model.recoverPending();
+  assert.deepEqual(model.getSnapshot().confirmations, [
+    { id: first.block.blockId, state: "protected", failure: "history" },
+    { id: second.block.blockId, state: "saved" },
+  ]);
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.deepEqual(queued(s.storage), [first]);
+  page.externalStorageChanged();
+  page.externalStorageChanged();
+  model.tick();
+  assert.equal(model.getSnapshot().saving, false);
+  assert.equal(writes, 2);
+  await Promise.all([retryFocusConfirmations(model), retryFocusConfirmations(model)]);
+  assert.equal(writes, 3);
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 2);
+  assert.equal(s.storage.activityWrites, 2);
+  page.disconnect();
+});
+
+test("histórico gravado continua salvo quando a limpeza falha e a montagem só remove a cópia", async () => {
+  const s = setup();
+  await leavePending(s, 5);
+  s.storage.beforeWrite = (key, value) => {
+    if (key === queueKey && JSON.parse(value).confirmations.length === 0) throw new Error("limpeza");
+  };
+  const first = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const page = mountStudy(first);
+  await first.recoverPending();
+  assert.equal(first.getSnapshot().confirmations[0].state, "cleanup-pending");
+  assert.equal(hasUnsavedFocusProgress(first.getSnapshot()), false);
+  assert.equal(first.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(queued(s.storage).length, 1);
+  page.disconnect();
+  s.storage.beforeWrite = undefined;
+  const second = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const reloaded = mountStudy(second);
+  assert.equal(second.getSnapshot().confirmations[0].state, "cleanup-pending");
+  await second.recoverPending();
+  assert.equal(second.getSnapshot().confirmations[0].state, "saved");
+  assert.equal(s.storage.activityWrites, 1);
+  assert.deepEqual(queued(s.storage), []);
+  reloaded.disconnect();
+});
+
+for (const [raw, error] of [
+  ["{", "invalid-json"],
+  ['{"version":2,"confirmations":[]}', "unsupported-version"],
+] as const) {
+  test(`montagem preserva a fila ilegível (${error})`, () => {
+    const s = setup();
+    s.storage.setItem(queueKey, raw);
+    const page = mountStudy(s.model);
+    assert.equal(s.model.getSnapshot().queueIssue, error);
+    assert.equal(s.model.getSnapshot().saving, false);
+    assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+    assert.equal(s.storage.getItem(queueKey), raw);
+    assert.equal(s.locks.requests.length, 0);
+    assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), false);
+    page.disconnect();
+  });
+}
+
+test("nova tentativa consegue ler uma fila que estava inacessível na montagem", async () => {
+  const s = setup();
+  await leavePending(s, 5);
+  const model = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  s.storage.failRead = true;
+  const page = mountStudy(model);
+  assert.equal(model.getSnapshot().queueIssue, "read-failed");
+  assert.equal(model.getSnapshot().historyUnavailable, true);
+  assert.equal(model.getSnapshot().daily, null);
+  s.storage.failRead = false;
+  await retryFocusConfirmations(model);
+  assert.equal(model.getSnapshot().queueIssue, null);
+  assert.equal(model.getSnapshot().confirmations[0].state, "saved");
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+  page.disconnect();
+});
+
+test("aviso acompanha a proteção em andamento, a falha em memória e a gravação comprovada", async () => {
+  const s = setup();
+  const page = mountStudy(s.model);
+  await s.model.start();
+  assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), false);
+  s.advance(1_000);
+  s.model.tick();
+  assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), true);
+  for (let step = 0; step < 10; step++) {
+    s.advance(30_000);
+    s.model.tick();
+  }
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+  const current = s.model.getSnapshot();
+  assert.equal(hasUnsavedFocusProgress(current, {
+    now: current.now, date: current.session?.date, monotonic: current.session!.confirmationTiming!.deadline + 1,
+  }), false);
+  const barrier = deferred();
+  s.locks.gate = barrier.promise;
+  s.storage.fail = true;
+  s.model.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.model.getSnapshot().confirmations[0].state, "saving");
+  assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), true);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  barrier.resolve();
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().confirmations[0].state, "at-risk");
+  assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), true);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.fail = false;
+  await retryFocusConfirmations(s.model);
+  assert.equal(s.model.getSnapshot().confirmations[0].state, "saved");
+  assert.equal(hasUnsavedFocusProgress(s.model.getSnapshot()), false);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  page.disconnect();
+  await s.control.dispose();
+  assert.equal(s.locks.held.size, 0);
+});
+
+test("confirmação só muda para protegida quando a fila comprova a gravação", async () => {
+  const s = setup();
+  const writingHistory = deferred();
+  const allowHistory = deferred();
+  const model = createFocusController({ storage: s.storage, clock: s.clock, control: s.control,
+    monotonicClock: s.clock, coordinator: s.locks, async persist(sessions) {
+      writingHistory.resolve();
+      await allowHistory.promise;
+      return appendActivities(s.storage, sessions, s.locks);
+    } });
+  const page = mountStudy(model);
+  await model.start();
+  for (let step = 0; step < 10; step++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  assert.equal(model.getSnapshot().confirmations[0].state, "saving");
+  await writingHistory.promise;
+  assert.equal(model.getSnapshot().confirmations[0].state, "protected");
+  assert.equal(model.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.equal(hasUnsavedFocusProgress(model.getSnapshot()), false);
+  allowHistory.resolve();
+  await model.save();
+  assert.equal(model.getSnapshot().confirmations[0].state, "saved");
+  page.disconnect();
+  await s.control.dispose();
+});
+
+test("aba observadora atualiza fila e histórico sem disputar lock nem adiantar crédito", async () => {
+  const s = setup();
+  const observer = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const page = mountStudy(observer);
+  const [entry] = await leavePending(s, 5);
+  let requests = s.locks.requests.length;
+  page.externalStorageChanged();
+  assert.equal(observer.getSnapshot().confirmations[0].state, "protected");
+  assert.equal(observer.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.equal(observer.getSnapshot().saving, false);
+  assert.equal(s.locks.requests.length, requests);
+  const writer = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const writingPage = mountStudy(writer);
+  await writer.recoverPending();
+  requests = s.locks.requests.length;
+  page.externalStorageChanged();
+  assert.equal(observer.getSnapshot().confirmations[0].id, entry.block.blockId);
+  assert.equal(observer.getSnapshot().confirmations[0].state, "saved");
+  assert.equal(observer.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(s.locks.requests.length, requests);
+  assert.equal(hasUnsavedFocusProgress(observer.getSnapshot()), false);
+  page.disconnect();
+  writingPage.disconnect();
+});
+
+test("duas montagens concorrentes e desmontagem em recuperação mantêm um único histórico sem notificar após dispose", async () => {
+  const s = setup();
+  await leavePending(s, 5, 2);
+  const bothRequested = deferred();
+  const release = deferred();
+  let requests = 0;
+  let tail = release.promise;
+  const coordinator = {
+    request<T>(name: string, options: { mode: "exclusive" }, operation: () => T) {
+      assert.equal(name, ACTIVITY_LOCK_NAME);
+      const job = tail.then(() => s.locks.request(name, options, operation));
+      tail = job.then(() => {}, () => {});
+      if (++requests === 2) bothRequested.resolve();
+      return job;
+    },
+  };
+  const options = { storage: s.storage, clock: s.clock, coordinator };
+  const first = createFocusController(options);
+  const second = createFocusController(options);
+  let notifications = 0;
+  first.subscribe(() => notifications++);
+  const firstPage = mountStudy(first);
+  const secondPage = mountStudy(second);
+  const jobs = [first.recoverPending(), second.recoverPending()];
+  await bothRequested.promise;
+  assert.equal(s.storage.activityWrites, 0);
+  assert.equal(first.getSnapshot().daily?.confirmedBlocks, 0);
+  firstPage.disconnect();
+  const before = notifications;
+  release.resolve();
+  await Promise.all(jobs);
+  assert.equal(notifications, before);
+  assert.equal(requests, 3);
+  assert.equal(s.storage.activityWrites, 2);
+  assert.equal(second.getSnapshot().daily?.confirmedBlocks, 2);
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.locks.held.size, 0);
+  secondPage.disconnect();
+});
+
+test("desmontagem imediata cancela a recuperação antes de solicitar qualquer lock", async () => {
+  const s = setup();
+  await leavePending(s, 5);
+  const model = createFocusController({ storage: s.storage, clock: s.clock, coordinator: s.locks });
+  const requests = s.locks.requests.length;
+  const page = mountStudy(model);
+  const work = model.recoverPending();
+  page.disconnect();
+  await work;
+  assert.equal(s.locks.requests.length, requests);
+  assert.equal(s.storage.activityWrites, 0);
+  assert.equal(queued(s.storage).length, 1);
 });

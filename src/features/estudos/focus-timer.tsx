@@ -3,10 +3,25 @@
 import { DAILY_GOAL_BLOCKS, DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES } from "./daily-goal";
 import { DailyGoalSelector } from "./daily-goal-selector";
 import { useFocusSession } from "./use-focus-session";
+import type { ConfirmationStatus } from "./focus-controller";
 
 const statusNames = {
   idle: "Pronto para começar", active: "Em foco", paused: "Sessão pausada",
   confirming: "Confirme sua presença", ended: "Sessão encerrada",
+};
+const confirmationMessages: Record<ConfirmationStatus["state"], { title: string; detail: string }> = {
+  saving: { title: "Salvando confirmação", detail: "A proteção ainda está sendo verificada. Aguarde antes de sair." },
+  protected: { title: "Confirmação protegida localmente", detail: "A confirmação está guardada neste navegador e ainda aguarda a gravação no histórico." },
+  "at-risk": { title: "Confirmação em risco", detail: "A confirmação está apenas na memória desta página. Fechar ou atualizar pode causar perda." },
+  saved: { title: "Estudo salvo", detail: "A confirmação foi comprovada no histórico de estudos." },
+  "cleanup-pending": { title: "Estudo salvo, limpeza pendente", detail: "O estudo já está no histórico. Uma cópia ainda aguarda remoção da fila, sem gerar novo crédito." },
+};
+const recoveryMessages: Record<NonNullable<ConfirmationStatus["failure"]>, string> = {
+  lock: "O navegador não conseguiu obter acesso para gravar a confirmação.",
+  queue: "Não foi possível verificar a confirmação guardada.",
+  history: "Não foi possível comprovar a gravação no histórico.",
+  goal: "Não foi possível conferir a meta original do bloco.",
+  cleanup: "Não foi possível retirar da fila a confirmação já salva.",
 };
 function time(milliseconds: number) {
   const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
@@ -17,7 +32,11 @@ export function FocusTimer() {
   const { snapshot, savingGoal, goalError, selectGoal, start, pause, resume, confirm, end, retry, refresh } = useFocusSession();
   if (!snapshot) return <p className="panel p-6" role="status">Preparando seu espaço de foco…</p>;
   const { view, selection } = snapshot;
-  const { session, daily, pending, saving, acquiring, ending } = view;
+  const { session, daily, pending, saving, acquiring, ending, confirmations, queueIssue } = view;
+  const canRetry = queueIssue === "read-failed" || (queueIssue === null && confirmations.some(({ state }) =>
+    state === "protected" || state === "at-risk" || state === "cleanup-pending"));
+  const recoveryFailures = new Set(confirmations.flatMap(({ state, failure }) =>
+    failure && state === "protected" ? [failure] : []));
   const status = session?.status ?? "idle";
   const last = session?.blocks.at(-1);
   const confirming = status === "confirming";
@@ -76,16 +95,27 @@ export function FocusTimer() {
           </section>
           <section className="panel p-6" aria-labelledby="save-title">
             <h2 id="save-title" className="text-sm font-semibold">Seus registros</h2>
-            <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{saving ? "Salvando confirmações… Aguarde antes de sair." : pending ? "Há confirmações apenas na memória desta página. Encerrar a sessão não as descarta, mas sair ou atualizar pode perdê-las." : "Evidências salvas ficam disponíveis neste navegador, mesmo após encerrar a sessão."}</p>
-            {pending > 0 && <button type="button" className="calendar-control mt-4" disabled={saving} onClick={() => void retry()}>Tentar salvar novamente</button>}
+            <div className="mt-3 space-y-2 text-sm leading-6 text-stone-600" role="status">
+              {Object.entries(confirmationMessages).map(([state, { title, detail }]) => {
+                const count = confirmations.filter(confirmation => confirmation.state === state).length;
+                return count > 0 && <p key={state}><strong>{title}{count > 1 && ` (${count})`}</strong>. {detail}</p>;
+              })}
+              {saving && !confirmations.some(({ state }) => state === "saving") && <p>Processando confirmações…</p>}
+              {[...recoveryFailures].map(stage => <p key={stage}><strong>Falha de recuperação.</strong> {recoveryMessages[stage]}</p>)}
+              {queueIssue && <p><strong>Falha de recuperação.</strong> {queueIssue === "read-failed"
+                ? "Não foi possível ler as confirmações guardadas neste navegador."
+                : "A lista de confirmações tem dados inconsistentes ou usa um formato desconhecido. Os dados foram preservados."}</p>}
+              {!confirmations.length && !queueIssue && !saving && <p>Nenhuma confirmação pendente neste navegador.</p>}
+            </div>
+            {canRetry && <button type="button" className="calendar-control mt-4" disabled={saving} onClick={() => void retry()}>Tentar salvar novamente</button>}
             <button type="button" className="calendar-control mt-4" onClick={refresh}>Reler meta e histórico</button>
           </section>
         </aside>
       </div>
-      {(view.controlError || (selection.goal && view.storageError)) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{selection.goal && view.storageError && <p>{pending ? "Ainda há confirmações para salvar. Tente novamente em Seus registros." : "Não foi possível consultar seus registros."}</p>}</div>}
+      {(view.controlError || view.historyUnavailable) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{view.historyUnavailable && <p>Não foi possível consultar o histórico de estudos ou a meta diária.</p>}</div>}
       <section className="mt-6 max-w-3xl text-xs leading-6 text-stone-600" aria-label="Como funciona">
         <p>Mantenha esta página visível durante o foco. Ao trocar de aba, o foco é pausado; lacunas longas, mudanças de data e regressões do relógio também exigem retomada. A confirmação tem prazo de 60 segundos e nunca é automática.</p>
-        <p className="mt-2">Ao sair ou atualizar, o progresso parcial e as confirmações ainda não salvas podem ser perdidos. Não há recuperação de sessões em andamento nesta versão. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>
+        <p className="mt-2">Ao sair ou atualizar, você pode perder o progresso parcial e as confirmações que ainda estão só na memória. Confirmações protegidas podem ser recuperadas ao abrir Estudos. Sessões em andamento são encerradas ao sair. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>
         <p className="mt-2">O controle exige Web Locks em contexto seguro e protege apenas instâncias cooperantes da mesma origem e partição do navegador. Não há sincronização entre dispositivos ou perfis. O calendário manual e o dashboard permanecem independentes.</p>
       </section>
     </div>

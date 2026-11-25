@@ -333,6 +333,20 @@ function pendingEvidence(pending: PendingConfirmation): ActivityEvidence | null 
   return parseEvidence({ sessionId, timeZone, block }, evidenceVersion);
 }
 
+function matchesEvidence(record: ActivityEvidence, expected: ActivityEvidence): boolean {
+  return record.block.blockId === expected.block.blockId
+    && fingerprint(record) === fingerprint(expected)
+    && record.block.startedAt === expected.block.startedAt
+    && record.block.blockMinutes === expected.block.blockMinutes;
+}
+
+/** Comprovação somente por leitura, inclusive para gravações de outra aba. */
+export function hasOfficialConfirmation(history: ActivityResult, pending: PendingConfirmation): boolean {
+  if (!history.ok) return false;
+  const expected = pendingEvidence(pending);
+  return expected !== null && history.evidence.some(record => matchesEvidence(record, expected));
+}
+
 function locateEvidence(
   histories: Record<Version, History>, expected: ActivityEvidence, expectedVersion: Version,
 ): "absent" | "match" | "conflict" {
@@ -343,8 +357,7 @@ function locateEvidence(
       const sameSlot = record.sessionId === expected.sessionId && record.block.id === expected.block.id;
       if (!sameBlock && !sameSlot) continue;
       // O ID local pode variar em cópias, mas o slot não pode apontar para outro bloco.
-      if (!sameBlock || version !== expectedVersion || fingerprint(record) !== fingerprint(expected)
-        || record.block.startedAt !== expected.block.startedAt) return "conflict";
+      if (version !== expectedVersion || !matchesEvidence(record, expected)) return "conflict";
       found = true;
     }
   }
