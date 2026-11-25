@@ -7,7 +7,7 @@ import type { ActivityStorage, ActivityLockCoordinator } from "./activity-store"
 const storePath = "./activity-store.ts";
 const motorPath = "./focus-session.ts";
 const validatorPath = "./validate-study-day.ts";
-const { ACTIVITY_STORAGE_KEY: key, ACTIVITY_STORAGE_V2_KEY: v2Key, ACTIVITY_LOCK_NAME, appendActivities: coordinatedAppend, readActivities, activitiesToFocusSessions }:
+const { ACTIVITY_STORAGE_KEY: key, ACTIVITY_STORAGE_V2_KEY: v2Key, ACTIVITY_LOCK_NAME, appendActivities: coordinatedAppend, readActivities, activitiesToFocusSessions, recoverPendingConfirmation }:
   typeof import("./activity-store") = await import(storePath);
 const { createFocusSession, transitionFocusSession }:
   typeof import("./focus-session") = await import(motorPath);
@@ -780,4 +780,340 @@ test("calendário continua classificando histórico v1 quando outra data tem evi
   const calendar = readCalendar(storage, now);
   assert.equal(calendar.activities.ok, true);
   assert.equal(classifyCalendarDay({ date: "2026-11-03", now, activities: calendar.activities }).status, "estudou");
+});
+
+const pendingPath = "./pending-confirmations-store.ts";
+const { PENDING_CONFIRMATIONS_STORAGE_KEY: queueKey, insertPendingConfirmation, readPendingConfirmations }:
+  typeof import("./pending-confirmations-store") = await import(pendingPath);
+type PendingConfirmation = import("./pending-confirmations-store").PendingConfirmation;
+
+function pendingEntry(evidenceVersion: 1 | 2 = 1, date = goalDate, blockMinutes: BlockMinutes = evidenceVersion === 1 ? 5 : 10): PendingConfirmation {
+  const startedAt = Date.parse(date + "T12:00:00Z");
+  const completedAt = startedAt + blockMinutes * 60_000;
+  return { evidenceVersion, sessionId: "session-" + date, timeZone: "America/Sao_Paulo",
+    block: { id: 1, blockId: "block-" + date, date, blockMinutes, startedAt, completedAt,
+      deadline: completedAt + 60_000, confirmedAt: completedAt + 1000 },
+    goal: { date, blockMinutes, lockedAt: startedAt - 1000 } };
+}
+
+function pendingSession(entry: PendingConfirmation): FocusSession {
+  const { blockMinutes, startedAt, ...v1Block } = entry.block;
+  return { sessionId: entry.sessionId, timeZone: entry.timeZone, date: entry.block.date,
+    blocks: [entry.evidenceVersion === 1 ? v1Block : entry.block], status: "ended",
+    lastObservedAt: v1Block.confirmedAt, activeMs: blockMinutes * 60_000, partialMs: 0,
+    ...(entry.evidenceVersion === 2 ? { blockMinutes, studyStartedAt: startedAt } : {}) };
+}
+
+function recoveryFixture(entries = [pendingEntry()]) {
+  const storage = new MemoryStorage();
+  const locks = new QueuedLocks();
+  storage.data.set(goalKey, JSON.stringify({ version: 1, goals: Object.fromEntries(entries.map(({ goal }) =>
+    [goal.date, { blockMinutes: goal.blockMinutes, lockedAt: goal.lockedAt }])) }));
+  for (const entry of entries) assert.deepEqual(insertPendingConfirmation(storage, entry), { ok: true, status: "inserted" });
+  const recover = (entry = entries[0], adapter: ActivityStorage = storage) =>
+    recoverPendingConfirmation(adapter, entry.block.blockId, locks);
+  return { storage, locks, recover };
+}
+
+const persisted = { ok: true, status: "persisted" };
+const alreadyPersisted = { ok: true, status: "already-persisted" };
+const notFound = { ok: false, stage: "queue", error: "not-found" };
+const historyConflict = { ok: false, stage: "history", error: "conflict" };
+
+for (const version of [1, 2] as const) {
+  test(`recuperação grava a evidência oficial v${version} e remove somente a pendência processada`, async () => {
+    const entry = pendingEntry(version);
+    const other = pendingEntry(1, "2026-11-03");
+    const { storage, locks, recover } = recoveryFixture([entry, other]);
+    const goals = storage.data.get(goalKey);
+    assert.equal(count(storage), 0);
+    assert.deepEqual(await recover(), persisted);
+    assert.deepEqual(locks.requests, [ACTIVITY_LOCK_NAME]);
+    const [record] = readActivities(storage).evidence;
+    assert.deepEqual(record, { sessionId: entry.sessionId, timeZone: entry.timeZone, block: pendingSession(entry).blocks[0] });
+    assert.equal(JSON.parse(storage.data.get(version === 1 ? key : v2Key)!).version, version);
+    assert.equal(storage.data.get(goalKey), goals);
+    assert.deepEqual(readPendingConfirmations(storage), { ok: true, envelope: { version: 1, confirmations: [other] } });
+    assert.equal(activitiesToFocusSessions([record]).length, 1);
+  });
+}
+
+test("recuperação reconhece evidência idêntica e repetição após limpeza não grava", async () => {
+  const entry = pendingEntry(2);
+  const { storage, recover } = recoveryFixture([entry]);
+  assert.ok((await appendActivities(storage, [pendingSession(entry)])).ok);
+  const original = storage.data.get(v2Key);
+  const writes = storage.writes;
+  assert.deepEqual(await recover(), alreadyPersisted);
+  assert.deepEqual(await recover(), notFound);
+  assert.equal(storage.data.get(v2Key), original);
+  assert.equal(storage.writes, writes + 1);
+});
+
+test("recuperação preserva conflito de conteúdo, versão, sessão ou slot", async () => {
+  const entry = pendingEntry();
+  const source = pendingSession(entry);
+  const [block] = source.blocks;
+  const variants = [
+    { ...source, blocks: [{ ...block, confirmedAt: entry.block.confirmedAt + 1 }] },
+    { ...source, sessionId: "other-session" },
+    { ...source, blocks: [{ ...block, blockId: "other-block" }] },
+    pendingSession({ ...entry, evidenceVersion: 2 }),
+  ];
+  for (const variant of variants) {
+    const { storage, recover } = recoveryFixture([entry]);
+    assert.ok((await appendActivities(storage, [variant])).ok);
+    const original = new Map(storage.data);
+    assert.deepEqual(await recover(), historyConflict);
+    assert.deepEqual(storage.data, original);
+  }
+});
+
+test("recuperação exige o início original no histórico v2", async () => {
+  const entry = pendingEntry(2);
+  const { storage, recover } = recoveryFixture([entry]);
+  const source = pendingSession(entry);
+  const startedAt = entry.block.startedAt - 1;
+  assert.ok((await appendActivities(storage, [{ ...source, studyStartedAt: startedAt,
+    blocks: [{ ...entry.block, startedAt }] }])).ok);
+  assert.deepEqual(await recover(), historyConflict);
+});
+
+test("recuperação preserva a deduplicação por ID global com alias numérico local", async () => {
+  const entry = pendingEntry();
+  const { storage, recover } = recoveryFixture([entry]);
+  const source = pendingSession(entry);
+  assert.ok((await appendActivities(storage, [{ ...source, blocks: [{ ...source.blocks[0], id: 99 }] }])).ok);
+  const original = storage.data.get(key);
+  assert.deepEqual(await recover(), alreadyPersisted);
+  assert.equal(storage.data.get(key), original);
+});
+
+test("duas recuperações aguardam o lock e adquirem uma vez cada, sem duplicar", async () => {
+  const { storage, locks, recover } = recoveryFixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const holder = locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" }, () => gate);
+  storage.reads.length = 0;
+  const first = recover();
+  const second = recover();
+  await Promise.resolve();
+  assert.deepEqual(storage.reads, []);
+  release();
+  await holder;
+  assert.deepEqual(await Promise.all([first, second]), [persisted, notFound]);
+  assert.deepEqual(locks.requests, Array(3).fill(ACTIVITY_LOCK_NAME));
+  assert.equal(readActivities(storage).evidence.length, 1);
+});
+
+test("recuperação e append concorrentes preservam deduplicação e outros blocos", async () => {
+  const entry = pendingEntry();
+  const source = pendingSession(entry);
+  const other = { ...source, sessionId: "other-session",
+    blocks: [{ ...source.blocks[0], blockId: "other-block" }] };
+  for (const appendFirst of [true, false]) {
+    const { storage, locks, recover } = recoveryFixture([entry]);
+    const append = () => coordinatedAppend(storage, [source, other], locks);
+    const results = await Promise.all(appendFirst ? [append(), recover()] : [recover(), append()]);
+    assert.deepEqual(results[appendFirst ? 1 : 0], appendFirst ? alreadyPersisted : persisted);
+    assert.ok(results.every(result => result.ok));
+    assert.deepEqual(locks.requests, [ACTIVITY_LOCK_NAME, ACTIVITY_LOCK_NAME]);
+    assert.equal(readActivities(storage).evidence.length, 2);
+  }
+});
+
+test("falhas de leitura ou escrita antes da gravação preservam a fila e nenhum crédito", async () => {
+  for (const error of ["read-failed", "write-failed"] as const) {
+    const { storage, recover } = recoveryFixture();
+    const before = new Map(storage.data);
+    const adapter: ActivityStorage = {
+      getItem(readKey) {
+        if (readKey === key && error === "read-failed") throw new Error("leitura");
+        return storage.getItem(readKey);
+      },
+      setItem() { throw new Error("escrita"); },
+    };
+    assert.deepEqual(await recover(undefined, adapter), { ok: false, stage: "history", error });
+    assert.equal(count(storage), 0);
+    assert.deepEqual(storage.data, before);
+    assert.deepEqual(await recover(), persisted);
+    assert.equal(count(storage), 1);
+  }
+});
+
+test("falha na verificação após gravação mantém a pendência para nova tentativa", async () => {
+  const { storage, recover } = recoveryFixture();
+  const pending = storage.data.get(queueKey);
+  const adapter: ActivityStorage = {
+    getItem(readKey) {
+      if (readKey === key && storage.data.has(key)) throw new Error("releitura");
+      return storage.getItem(readKey);
+    },
+    setItem: (key, value) => storage.setItem(key, value),
+  };
+  assert.deepEqual(await recover(undefined, adapter), { ok: false, stage: "history", error: "read-failed" });
+  assert.equal(count(storage), 1);
+  assert.equal(storage.data.get(queueKey), pending);
+  assert.deepEqual(await recover(), alreadyPersisted);
+  assert.equal(count(storage), 1);
+});
+
+test("falha na limpeza é explícita e mantém o histórico válido", async () => {
+  for (const throws of [true, false]) {
+    const { storage, recover } = recoveryFixture();
+    const pending = storage.data.get(queueKey);
+    const adapter: ActivityStorage = {
+      getItem: key => storage.getItem(key),
+      setItem(writeKey, value) {
+        if (writeKey !== queueKey) storage.setItem(writeKey, value);
+        else if (throws) throw new Error("limpeza");
+      },
+    };
+    assert.deepEqual(await recover(undefined, adapter), { ok: false, stage: "cleanup",
+      error: throws ? "write-failed" : "unconfirmed-cleanup" });
+    assert.equal(count(storage), 1);
+    assert.equal(storage.data.get(queueKey), pending);
+    assert.deepEqual(await recover(), alreadyPersisted);
+    assert.equal(count(storage), 1);
+  }
+});
+
+test("fila corrompida ou incompatível bloqueia recuperação sem tocar no histórico", async () => {
+  for (const [raw, error] of [["{", "invalid-json"], ['{"version":9,"confirmations":[]}', "unsupported-version"]]) {
+    const { storage, recover } = recoveryFixture();
+    storage.data.set(queueKey, raw);
+    const before = new Map(storage.data);
+    assert.deepEqual(await recover(), { ok: false, stage: "queue", error });
+    assert.deepEqual(storage.data, before);
+  }
+});
+
+test("histórico corrompido ou incompatível preserva o conteúdo e a fila", async () => {
+  for (const [raw, error] of [["{", "invalid-data"], ['{"version":9,"evidence":[]}', "unsupported-version"],
+    ['{"version":2,"evidence":[null]}', "invalid-records"]]) {
+    const { storage, recover } = recoveryFixture();
+    storage.data.set(v2Key, raw);
+    const before = new Map(storage.data);
+    assert.deepEqual(await recover(), { ok: false, stage: "history", error });
+    assert.deepEqual(storage.data, before);
+  }
+});
+
+test("recuperação v1 e v2 exige a meta original bloqueada, inclusive o instante exato", async () => {
+  for (const version of [1, 2] as const) {
+    const entry = pendingEntry(version);
+    for (const goal of [undefined, { blockMinutes: entry.goal.blockMinutes, lockedAt: null },
+      { blockMinutes: 25, lockedAt: entry.goal.lockedAt },
+      { blockMinutes: entry.goal.blockMinutes, lockedAt: entry.goal.lockedAt - 1 }]) {
+      const { storage, recover } = recoveryFixture([entry]);
+      storage.data.set(goalKey, JSON.stringify({ version: 1, goals: { [goalDate]: goal } }));
+      const before = new Map(storage.data);
+      assert.deepEqual(await recover(), { ok: false, stage: "goal", error: "goal-mismatch" });
+      assert.deepEqual(storage.data, before);
+    }
+  }
+});
+
+test("meta ilegível ou corrompida bloqueia até a limpeza de uma evidência v1 já existente", async () => {
+  const entry = pendingEntry();
+  const { storage, recover } = recoveryFixture([entry]);
+  assert.ok((await appendActivities(storage, [pendingSession(entry)])).ok);
+  const adapter: ActivityStorage = {
+    getItem(key) {
+      if (key === goalKey) throw new Error("leitura da meta");
+      return storage.getItem(key);
+    },
+    setItem: (key, value) => storage.setItem(key, value),
+  };
+  assert.deepEqual(await recover(entry, adapter), { ok: false, stage: "goal", error: "read-failed" });
+  storage.data.set(goalKey, "{");
+  const before = new Map(storage.data);
+  assert.deepEqual(await recover(), { ok: false, stage: "goal", error: "invalid-data" });
+  assert.deepEqual(storage.data, before);
+});
+
+test("recupera o dia anterior com meta original e preserva evidência legada sem IDs", async () => {
+  const entry = pendingEntry(1, "2026-11-03");
+  const today = pendingEntry(2);
+  const { storage, recover } = recoveryFixture([entry, today]);
+  const legacyBlock = { id: 1, date: entry.block.date, completedAt: entry.block.completedAt,
+    confirmedAt: entry.block.confirmedAt, deadline: entry.block.deadline, extra: [1, 2] };
+  const legacyRecord = { timeZone: entry.timeZone, block: legacyBlock };
+  storage.data.set(key, JSON.stringify({ version: 1, evidence: [legacyRecord], extra: true }));
+  const goals = storage.data.get(goalKey);
+  assert.deepEqual(await recover(), persisted);
+  assert.deepEqual(JSON.parse(storage.data.get(key)!).evidence[0], legacyRecord);
+  assert.equal(JSON.parse(storage.data.get(key)!).extra, true);
+  assert.equal(storage.data.get(goalKey), goals);
+  const sessions = activitiesToFocusSessions(readActivities(storage).evidence);
+  assert.equal(validateStudyDay({ date: entry.block.date, timeZone: entry.timeZone, now: clock(),
+    sessions }).confirmedBlocks, 1);
+  assert.equal(count(storage), 0);
+});
+
+test("fila mista é recuperada por entrada e append continua recusando lote novo misto", async () => {
+  const v1 = pendingEntry();
+  const v2 = pendingEntry(2, "2026-11-03");
+  const { storage, recover } = recoveryFixture([v1, v2]);
+  const before = new Map(storage.data);
+  assert.equal((await appendActivities(storage, [pendingSession(v1), pendingSession(v2)])).error, "invalid-input");
+  assert.deepEqual(storage.data, before);
+  assert.deepEqual(await recover(v2), persisted);
+  assert.deepEqual(await recover(v1), persisted);
+  assert.equal(readActivities(storage).evidence.length, 2);
+});
+
+test("escrita incerta que persistiu é comprovada e a repetição é segura", async () => {
+  const { storage, recover } = recoveryFixture();
+  const adapter: ActivityStorage = {
+    getItem: key => storage.getItem(key),
+    setItem(writeKey, value) {
+      storage.setItem(writeKey, value);
+      if (writeKey === key) throw new Error("resultado incerto");
+    },
+  };
+  assert.deepEqual(await recover(undefined, adapter), persisted);
+  assert.deepEqual(await recover(), notFound);
+  assert.equal(count(storage), 1);
+});
+
+test("escrita sem exceção e sem evidência comprovada preserva a pendência", async () => {
+  const { storage, recover } = recoveryFixture();
+  const before = new Map(storage.data);
+  const adapter: ActivityStorage = { getItem: key => storage.getItem(key), setItem() {} };
+  assert.deepEqual(await recover(undefined, adapter), { ok: false, stage: "history", error: "unconfirmed-write" });
+  assert.deepEqual(storage.data, before);
+  assert.equal(count(storage), 0);
+  assert.deepEqual(await recover(), persisted);
+});
+
+test("resultado incerto com releitura indisponível permite retry sem duplicação", async () => {
+  const { storage, recover } = recoveryFixture();
+  const pending = storage.data.get(queueKey);
+  const adapter: ActivityStorage = {
+    getItem(readKey) {
+      if (readKey === key && storage.data.has(key)) throw new Error("releitura indisponível");
+      return storage.getItem(readKey);
+    },
+    setItem(writeKey, value) {
+      storage.setItem(writeKey, value);
+      if (writeKey === key) throw new Error("resultado incerto");
+    },
+  };
+  assert.deepEqual(await recover(undefined, adapter), { ok: false, stage: "history", error: "read-failed" });
+  assert.equal(storage.data.get(queueKey), pending);
+  assert.deepEqual(await recover(), alreadyPersisted);
+  assert.equal(count(storage), 1);
+});
+
+test("recuperação trata lock indisponível ou recusado antes de consultar armazenamento", async () => {
+  const storage = new MemoryStorage();
+  const blockId = pendingEntry().block.blockId;
+  const rejected: ActivityLockCoordinator = { request() { throw new Error("negado"); } };
+  assert.deepEqual(await recoverPendingConfirmation(storage, blockId, null),
+    { ok: false, stage: "lock", error: "lock-unavailable" });
+  assert.deepEqual(await recoverPendingConfirmation(storage, blockId, rejected),
+    { ok: false, stage: "lock", error: "lock-failed" });
+  assert.equal(storage.reads.length, 0);
+  assert.equal(storage.writes, 0);
 });

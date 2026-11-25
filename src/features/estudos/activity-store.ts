@@ -4,6 +4,9 @@ import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, defaultDailyGoal, isBlockM
 import { CONFIRMATION_MS } from "./focus-session.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { readDailyGoal } from "./daily-goal-reader.ts";
+// @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
+import { readPendingConfirmations, removePendingConfirmation } from "./pending-confirmations-store.ts";
+import type { PendingConfirmation, PendingConfirmationsReadResult, PendingConfirmationMutationResult } from "./pending-confirmations-store";
 import type { FocusBlock, FocusSession } from "./focus-session";
 
 export const ACTIVITY_STORAGE_KEY = "juh:atividades:v1";
@@ -93,6 +96,11 @@ function unique(records: readonly ActivityEvidence[]): ActivityEvidence[] {
     .sort((a, b) => a.block.completedAt - b.block.completedAt);
 }
 
+function fingerprint({ sessionId, timeZone, block }: ActivityEvidence): string {
+  return JSON.stringify([sessionId, timeZone, block.date,
+    block.completedAt, block.deadline, block.confirmedAt, block.blockMinutes ?? DEFAULT_BLOCK_MINUTES]);
+}
+
 function conflicting(records: readonly ActivityEvidence[]): boolean {
   const blocks = new Map<string, string>();
   const slots = new Map<string, string>();
@@ -100,17 +108,16 @@ function conflicting(records: readonly ActivityEvidence[]): boolean {
   for (const { sessionId, timeZone, block } of records) {
     if (sessionId === undefined) continue;
     const blockId = block.blockId!;
-    const fingerprint = JSON.stringify([sessionId, timeZone, block.date,
-      block.completedAt, block.deadline, block.confirmedAt, block.blockMinutes ?? DEFAULT_BLOCK_MINUTES]);
+    const content = fingerprint({ sessionId, timeZone, block });
     const slot = JSON.stringify([sessionId, block.id]);
-    if ((blocks.has(blockId) && blocks.get(blockId) !== fingerprint)
+    if ((blocks.has(blockId) && blocks.get(blockId) !== content)
       || (slots.has(slot) && slots.get(slot) !== blockId)) return true;
     if (block.blockMinutes !== undefined && block.startedAt !== undefined) {
       const previous = starts.get(blockId);
       if (previous !== undefined && previous !== block.startedAt) return true;
       starts.set(blockId, block.startedAt);
     }
-    blocks.set(blockId, fingerprint);
+    blocks.set(blockId, content);
     slots.set(slot, blockId);
   }
   return false;
@@ -163,7 +170,7 @@ function readSnapshot(storage: Pick<ActivityStorage, "getItem">) {
   };
 }
 
-function inspect(storage: Pick<ActivityStorage, "getItem">, snapshot: ReturnType<typeof readSnapshot>) {
+function inspectSnapshot(storage: Pick<ActivityStorage, "getItem">, snapshot: ReturnType<typeof readSnapshot>) {
   const v1 = decode(snapshot[1], 1);
   const v2 = decode(snapshot[2], 2);
   if (typeof v1 === "string") return { result: failure(v1) };
@@ -180,10 +187,14 @@ function inspect(storage: Pick<ActivityStorage, "getItem">, snapshot: ReturnType
   return { result, stored, histories: { 1: v1, 2: v2 } };
 }
 
+function inspect(storage: Pick<ActivityStorage, "getItem">) {
+  try { return inspectSnapshot(storage, readSnapshot(storage)); }
+  catch { return { result: failure("read-failed") }; }
+}
+
 /** As evidências v2 são verificadas contra o armazenamento oficial de metas. */
 export function readActivities(storage: ActivityStorage): ActivityResult {
-  try { return inspect(storage, readSnapshot(storage)).result; }
-  catch { return failure("read-failed"); }
+  return inspect(storage).result;
 }
 
 /** Nome compartilhado por todos os escritores de atividades da mesma origem. */
@@ -197,7 +208,7 @@ export interface ActivityLockCoordinator {
 }
 
 /**
- * Única entrada pública de gravação. Leitura, validação, deduplicação e escrita
+ * Grava evidências de sessões. Leitura, validação, deduplicação e escrita
  * ficam sob o mesmo Web Lock. Não recebe snapshots do histórico como fonte.
  * Web Locks exige suporte do navegador e contexto seguro; sem a API não escreve.
  * Não protege contra versões antigas ou escritores diretos de localStorage que
@@ -210,10 +221,7 @@ export async function appendActivities(
   coordinator?: ActivityLockCoordinator | null,
 ): Promise<ActivityResult> {
   try {
-    // Resolução apenas na chamada: nenhuma API do navegador é lida ao importar.
-    const locks = coordinator === undefined
-      ? (typeof navigator !== "undefined" ? navigator.locks : undefined)
-      : coordinator;
+    const locks = resolveLocks(coordinator);
     if (!locks) return { ok: false, evidence: [], rejectedRecords: 0, error: "lock-unavailable" };
     return await locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" },
       () => appendActivitiesLocked(storage, sessions));
@@ -222,12 +230,13 @@ export async function appendActivities(
   }
 }
 
-// Privada: a interface não pode importar uma gravação sem coordenação.
-// A releitura defensiva continua detectando interferências de escritores antigos.
-function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
-  // Registra também as chaves consultadas pelo leitor oficial de metas.
+function resolveLocks(coordinator: ActivityLockCoordinator | null | undefined) {
+  return coordinator === undefined && typeof navigator !== "undefined" ? navigator.locks : coordinator;
+}
+
+function trackReads(storage: ActivityStorage) {
   const observed = new Map<string, string | null>();
-  const trackedStorage = {
+  const reader = {
     getItem(key: string) {
       if (observed.has(key)) return observed.get(key)!;
       const raw = storage.getItem(key);
@@ -235,10 +244,12 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
       return raw;
     },
   };
-  let snapshot: ReturnType<typeof readSnapshot>;
-  try { snapshot = readSnapshot(trackedStorage); }
-  catch { return failure("read-failed"); }
-  const { result: current, stored, histories } = inspect(trackedStorage, snapshot);
+  return { observed, reader };
+}
+
+function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
+  const { observed, reader } = trackReads(storage);
+  const { result: current, stored, histories } = inspect(reader);
   if (!current.ok || !stored || !histories) return current;
   const invalid = { ...current, ok: false, error: "invalid-input" as const };
   const additions: ActivityEvidence[] = [];
@@ -262,7 +273,14 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
     }
   }
   if (conflicting([...stored, ...additions])) return invalid;
-  const goalError = checkGoals(trackedStorage, additions);
+  return writeActivitiesLocked(storage, current, histories, { reader, observed }, additions);
+}
+
+function writeActivitiesLocked(
+  storage: ActivityStorage, current: ActivityResult, histories: Record<Version, History>,
+  { reader, observed }: ReturnType<typeof trackReads>, additions: readonly ActivityEvidence[],
+): ActivityResult {
+  const goalError = checkGoals(reader, additions);
   if (goalError) return { ...current, ok: false, error: goalError };
 
   try {
@@ -276,7 +294,9 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
   if (fresh.length === 0) return current;
   const version = fresh[0].block.blockMinutes === undefined ? 1 : 2;
   // Cada chamada grava uma única chave para evitar sucesso parcial entre versões.
-  if (fresh.some(record => (record.block.blockMinutes === undefined ? 1 : 2) !== version)) return invalid;
+  if (fresh.some(record => (record.block.blockMinutes === undefined ? 1 : 2) !== version)) {
+    return { ...current, ok: false, error: "invalid-input" };
+  }
   const { envelope } = histories[version];
   const key = version === 1 ? ACTIVITY_STORAGE_KEY : ACTIVITY_STORAGE_V2_KEY;
   try { storage.setItem(key, JSON.stringify({ ...envelope,
@@ -284,6 +304,111 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
   catch { return { ...current, ok: false, error: "write-failed" }; }
   if (version === 2) fresh.forEach(markVerified);
   return { ok: true, evidence: unique([...current.evidence, ...fresh]), rejectedRecords: 0 };
+}
+
+export type PendingConfirmationRecoveryResult =
+  | { readonly ok: true; readonly status: "persisted" | "already-persisted" }
+  | { readonly ok: false; readonly stage: "lock"; readonly error: "lock-unavailable" | "lock-failed" }
+  | { readonly ok: false; readonly stage: "queue"; readonly error:
+      Extract<PendingConfirmationsReadResult, { ok: false }>["error"] | "invalid-input" | "not-found" }
+  | { readonly ok: false; readonly stage: "history"; readonly error: ActivityError | "unconfirmed-write" }
+  | { readonly ok: false; readonly stage: "goal"; readonly error:
+      Extract<ReturnType<typeof readDailyGoal>, { ok: false }>["error"] | "goal-mismatch" }
+  | { readonly ok: false; readonly stage: "cleanup"; readonly error:
+      Extract<PendingConfirmationMutationResult, { ok: false }>["error"] | "unconfirmed-cleanup" };
+
+type GoalFailure = Extract<PendingConfirmationRecoveryResult, { stage: "goal" }>;
+
+function checkOriginalGoal(storage: Pick<ActivityStorage, "getItem">, pending: PendingConfirmation): GoalFailure | undefined {
+  const { goal } = pending;
+  const result = readDailyGoal(storage, goal.date);
+  if (!result.ok) return { ...result, stage: "goal" };
+  if (!result.goal.locked || result.goal.blockMinutes !== goal.blockMinutes || result.goal.lockedAt !== goal.lockedAt) {
+    return { ok: false, stage: "goal", error: "goal-mismatch" };
+  }
+}
+
+function pendingEvidence(pending: PendingConfirmation): ActivityEvidence | null {
+  const { evidenceVersion, sessionId, timeZone, block } = pending;
+  return parseEvidence({ sessionId, timeZone, block }, evidenceVersion);
+}
+
+function locateEvidence(
+  histories: Record<Version, History>, expected: ActivityEvidence, expectedVersion: Version,
+): "absent" | "match" | "conflict" {
+  let found = false;
+  for (const version of [1, 2] as const) {
+    for (const record of histories[version].evidence) {
+      const sameBlock = record.block.blockId === expected.block.blockId;
+      const sameSlot = record.sessionId === expected.sessionId && record.block.id === expected.block.id;
+      if (!sameBlock && !sameSlot) continue;
+      // O ID local pode variar em cópias, mas o slot não pode apontar para outro bloco.
+      if (!sameBlock || version !== expectedVersion || fingerprint(record) !== fingerprint(expected)
+        || record.block.startedAt !== expected.block.startedAt) return "conflict";
+      found = true;
+    }
+  }
+  return found ? "match" : "absent";
+}
+
+/** Processa uma entrada da fila. Após a remoção, uma nova chamada retorna not-found. */
+export async function recoverPendingConfirmation(
+  storage: ActivityStorage, blockId: string, coordinator?: ActivityLockCoordinator | null,
+): Promise<PendingConfirmationRecoveryResult> {
+  try {
+    const locks = resolveLocks(coordinator);
+    if (!locks) return { ok: false, stage: "lock", error: "lock-unavailable" };
+    return await locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" },
+      () => recoverPendingConfirmationLocked(storage, blockId));
+  } catch {
+    return { ok: false, stage: "lock", error: "lock-failed" };
+  }
+}
+
+function recoverPendingConfirmationLocked(storage: ActivityStorage, blockId: string): PendingConfirmationRecoveryResult {
+  if (!validId(blockId)) return { ok: false, stage: "queue", error: "invalid-input" };
+  const queue = readPendingConfirmations(storage);
+  if (!queue.ok) return { ...queue, stage: "queue" };
+  const pending = queue.envelope.confirmations.find(entry => entry.block.blockId === blockId);
+  if (!pending) return { ok: false, stage: "queue", error: "not-found" };
+
+  const expected = pendingEvidence(pending);
+  if (!expected) return { ok: false, stage: "history", error: "invalid-input" };
+  const { observed, reader } = trackReads(storage);
+  const { result: current, histories } = inspect(reader);
+  if (!current.ok || !histories) return { ok: false, stage: "history", error: current.error ?? "invalid-data" };
+
+  const existing = locateEvidence(histories, expected, pending.evidenceVersion);
+  if (existing === "conflict") return { ok: false, stage: "history", error: "conflict" };
+  const goalFailure = checkOriginalGoal(reader, pending);
+  if (goalFailure) return goalFailure;
+
+  if (existing === "absent") {
+    const write = writeActivitiesLocked(storage, current, histories, { reader, observed }, [expected]);
+    if (!write.ok && write.error !== "write-failed") {
+      return { ok: false, stage: "history", error: write.error ?? "write-failed" };
+    }
+    // Um setItem que lançou exceção pode ter gravado. Só a releitura confirma.
+    const proof = inspect(storage);
+    if (!proof.result.ok || !proof.histories) {
+      return { ok: false, stage: "history", error: proof.result.error ?? "invalid-data" };
+    }
+    const match = locateEvidence(proof.histories, expected, pending.evidenceVersion);
+    if (match !== "match") {
+      return { ok: false, stage: "history", error: match === "conflict" ? "conflict" : write.error ?? "unconfirmed-write" };
+    }
+    const goalFailure = checkOriginalGoal(storage, pending);
+    if (goalFailure) return goalFailure;
+  }
+
+  const removal = removePendingConfirmation(storage, pending);
+  if (!removal.ok) return { ...removal, stage: "cleanup" };
+  const remaining = readPendingConfirmations(storage);
+  if (!remaining.ok) return { ...remaining, stage: "cleanup" };
+  if (remaining.envelope.confirmations.some(entry => entry.block.blockId === blockId)) {
+    return { ok: false, stage: "cleanup", error: "unconfirmed-cleanup" };
+  }
+  return { ok: true, status: existing === "match" ? "already-persisted" : "persisted" };
 }
 
 function markVerified(record: ActivityEvidence): void {
