@@ -5,7 +5,7 @@ import { CONFIRMATION_MS } from "./focus-session.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { readDailyGoal } from "./daily-goal-reader.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
-import { readPendingConfirmations, removePendingConfirmation } from "./pending-confirmations-store.ts";
+import { insertPendingConfirmation, readPendingConfirmations, removePendingConfirmation } from "./pending-confirmations-store.ts";
 import type { PendingConfirmation, PendingConfirmationsReadResult, PendingConfirmationMutationResult } from "./pending-confirmations-store";
 import type { FocusBlock, FocusSession } from "./focus-session";
 
@@ -351,26 +351,70 @@ function locateEvidence(
   return found ? "match" : "absent";
 }
 
-/** Processa uma entrada da fila. Após a remoção, uma nova chamada retorna not-found. */
+type PendingConfirmationEnqueueResult = PendingConfirmationMutationResult
+  | { readonly ok: false; readonly error: "lock-unavailable" | "lock-failed" };
+
+/** Protege a entrada antes de solicitar a escrita no histórico. */
+export async function enqueuePendingConfirmation(
+  storage: ActivityStorage, confirmation: PendingConfirmation, coordinator?: ActivityLockCoordinator | null,
+): Promise<PendingConfirmationEnqueueResult> {
+  try {
+    const locks = resolveLocks(coordinator);
+    if (!locks) return { ok: false, error: "lock-unavailable" };
+    return await locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" }, () => {
+      const insertion = insertPendingConfirmation(storage, confirmation);
+      if (!insertion.ok) return insertion;
+      const proof = readPendingConfirmations(storage);
+      if (!proof.ok) return proof;
+      return proof.envelope.confirmations.some(entry => entry.block.blockId === confirmation.block.blockId)
+        ? insertion : { ok: false, error: "write-failed" };
+    });
+  } catch {
+    return { ok: false, error: "lock-failed" };
+  }
+}
+
+interface CurrentConfirmation {
+  readonly confirmation: PendingConfirmation;
+  /** Fallback somente após falha de escrita da fila. Verify comprova um escritor injetado. */
+  readonly mode: "queued" | "fallback" | "verify";
+}
+
+/** Processa uma entrada da fila. Com a evidência esperada em memória, também
+ * comprova conclusões de outra aba e permite fallback pelo mesmo escritor. */
 export async function recoverPendingConfirmation(
-  storage: ActivityStorage, blockId: string, coordinator?: ActivityLockCoordinator | null,
+  storage: ActivityStorage, target: string | CurrentConfirmation, coordinator?: ActivityLockCoordinator | null,
 ): Promise<PendingConfirmationRecoveryResult> {
   try {
     const locks = resolveLocks(coordinator);
     if (!locks) return { ok: false, stage: "lock", error: "lock-unavailable" };
     return await locks.request(ACTIVITY_LOCK_NAME, { mode: "exclusive" },
-      () => recoverPendingConfirmationLocked(storage, blockId));
+      () => recoverPendingConfirmationLocked(storage, target));
   } catch {
     return { ok: false, stage: "lock", error: "lock-failed" };
   }
 }
 
-function recoverPendingConfirmationLocked(storage: ActivityStorage, blockId: string): PendingConfirmationRecoveryResult {
+function recoverPendingConfirmationLocked(
+  storage: ActivityStorage, target: string | CurrentConfirmation,
+): PendingConfirmationRecoveryResult {
+  const supplied = typeof target === "string" ? undefined : target;
+  const blockId = typeof target === "string" ? target : target.confirmation.block.blockId;
   if (!validId(blockId)) return { ok: false, stage: "queue", error: "invalid-input" };
   const queue = readPendingConfirmations(storage);
   if (!queue.ok) return { ...queue, stage: "queue" };
-  const pending = queue.envelope.confirmations.find(entry => entry.block.blockId === blockId);
+  const queued = queue.envelope.confirmations.find(entry => entry.block.blockId === blockId);
+  const pending = supplied?.confirmation ?? queued;
   if (!pending) return { ok: false, stage: "queue", error: "not-found" };
+  if (supplied && queued) {
+    // Com a entrada presente, insert somente valida a identidade e o conteúdo.
+    const match = insertPendingConfirmation(storage, pending);
+    if (!match.ok) return { ...match, stage: "queue",
+      error: match.error === "write-failed" ? "conflict" : match.error };
+  } else if (supplied && queue.envelope.confirmations.some(entry =>
+    entry.sessionId === pending.sessionId && entry.block.id === pending.block.id)) {
+    return { ok: false, stage: "queue", error: "conflict" };
+  }
 
   const expected = pendingEvidence(pending);
   if (!expected) return { ok: false, stage: "history", error: "invalid-input" };
@@ -384,6 +428,8 @@ function recoverPendingConfirmationLocked(storage: ActivityStorage, blockId: str
   if (goalFailure) return goalFailure;
 
   if (existing === "absent") {
+    if (supplied?.mode === "verify") return { ok: false, stage: "history", error: "unconfirmed-write" };
+    if (!queued && supplied?.mode !== "fallback") return { ok: false, stage: "queue", error: "not-found" };
     const write = writeActivitiesLocked(storage, current, histories, { reader, observed }, [expected]);
     if (!write.ok && write.error !== "write-failed") {
       return { ok: false, stage: "history", error: write.error ?? "write-failed" };
@@ -401,6 +447,7 @@ function recoverPendingConfirmationLocked(storage: ActivityStorage, blockId: str
     if (goalFailure) return goalFailure;
   }
 
+  if (!queued) return { ok: true, status: existing === "match" ? "already-persisted" : "persisted" };
   const removal = removePendingConfirmation(storage, pending);
   if (!removal.ok) return { ...removal, stage: "cleanup" };
   const remaining = readPendingConfirmations(storage);

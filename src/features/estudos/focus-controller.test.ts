@@ -21,6 +21,8 @@ const controllerPath = "./focus-controller.ts";
 const runtimePath = "./focus-runtime.ts";
 const motorPath = "./focus-session.ts";
 const storagePath = "./activity-store.ts";
+const queuePath = "./pending-confirmations-store.ts";
+const { PENDING_CONFIRMATIONS_STORAGE_KEY, readPendingConfirmations }: typeof import("./pending-confirmations-store") = await import(queuePath);
 const lockPath = "./focus-lock.ts";
 const { createFocusController }: typeof import("./focus-controller") = await import(controllerPath);
 const { connectFocusRuntime }: typeof import("./focus-runtime") = await import(runtimePath);
@@ -74,14 +76,18 @@ class Storage implements ActivityStorage {
   failRead = false;
   fail = false;
   activityWrites = 0;
+  beforeWrite?: (key: string, value: string) => "ignore" | void;
+  afterWrite?: (key: string) => void;
   getItem(key: string) {
     if (this.failRead) throw new Error("leitura indisponível");
     return this.records.get(key) ?? null;
   }
   setItem(key: string, value: string) {
     if (this.fail) throw new Error("quota");
+    if (this.beforeWrite?.(key, value) === "ignore") return;
     this.records.set(key, value);
-    if (key !== DAILY_GOAL_STORAGE_KEY) this.activityWrites++;
+    if (key === ACTIVITY_STORAGE_KEY || key === ACTIVITY_STORAGE_V2_KEY) this.activityWrites++;
+    this.afterWrite?.(key);
   }
 }
 function setup(start = "2026-11-04T12:00:00Z") {
@@ -89,9 +95,15 @@ function setup(start = "2026-11-04T12:00:00Z") {
   const locks = new Locks();
   const storage = new Storage();
   const control = createFocusControl(locks);
-  const model = createFocusController({ storage, control, coordinator: locks, clock: () => now });
-  return { model, locks, storage, control, clock: () => now, advance(ms: number) { now += ms; },
-    block(minutes = 5) { for (let i = 0; i < minutes * 2; i++) { now += 30_000; model.tick(); } } };
+  let monotonic = 0;
+  const model = createFocusController({ storage, control, coordinator: locks, clock: () => now,
+    monotonicClock: () => monotonic });
+  function advance(ms: number) {
+    now += ms;
+    monotonic += Math.max(ms, 0);
+  }
+  return { model, locks, storage, control, clock: () => now, advance,
+    block(minutes = 5) { for (let i = 0; i < minutes * 2; i++) { advance(30_000); model.tick(); } } };
 }
 
 test("início só ocorre após aquisição; cliques repetidos não criam sessões", async () => {
@@ -1115,4 +1127,470 @@ test("meta personalizada conta um e dois blocos apenas após persistência", asy
   s.model.refresh();
   assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 2);
   await s.model.dispose();
+});
+
+const queueKey = PENDING_CONFIRMATIONS_STORAGE_KEY;
+function queued(storage: ActivityStorage) {
+  const result = readPendingConfirmations(storage);
+  assert.ok(result.ok);
+  return result.envelope.confirmations;
+}
+
+for (const minutes of [5, 10] as const) {
+  test(`fila precede o histórico v${minutes === 5 ? 1 : 2} e preserva a meta oficial original`, async () => {
+    const s = setup();
+    await s.model.start(minutes);
+    const origin = s.clock();
+    const goal = readDailyGoal(s.storage, TEST_DATE);
+    assert.ok(goal.ok && goal.goal.locked);
+    s.block(minutes);
+    const session = s.model.getSnapshot().session!;
+    const [block] = session.blocks;
+    const keys: string[] = [];
+    const historyKey = minutes === 5 ? ACTIVITY_STORAGE_KEY : ACTIVITY_STORAGE_V2_KEY;
+    s.storage.beforeWrite = key => {
+      keys.push(key);
+      assert.ok(s.locks.held.has(ACTIVITY_LOCK_NAME));
+      assert.ok(s.locks.held.has(FOCUS_LOCK_NAME));
+      if (key === historyKey) {
+        assert.deepEqual(queued(s.storage), [{
+          evidenceVersion: minutes === 5 ? 1 : 2, sessionId: session.sessionId, timeZone: session.timeZone,
+          block: { ...block, startedAt: origin, blockMinutes: minutes, confirmedAt: block.deadline },
+          goal: { date: TEST_DATE, blockMinutes: minutes, lockedAt: goal.goal.lockedAt },
+        }]);
+        assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+      }
+    };
+    s.advance(60_000);
+    s.model.act({ type: "confirm", blockId: 1 });
+    await s.model.save();
+    assert.deepEqual(keys, [queueKey, historyKey, queueKey]);
+    assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+    const [official] = readActivities(s.storage).evidence;
+    assert.equal(official.block.startedAt, minutes === 5 ? undefined : origin);
+    assert.equal(official.block.confirmedAt, block.deadline);
+    assert.deepEqual(queued(s.storage), []);
+    await s.model.dispose();
+  });
+}
+
+for (const situation of ["incompleto", "concluído sem confirmação", "expirado", "relógio civil em regressão", "relógio monotônico expirado"] as const) {
+  test(`fila permanece vazia com bloco ${situation}`, async () => {
+    const s = setup();
+    let monotonic = 0;
+    const model = createFocusController({ storage: s.storage, coordinator: s.locks, control: s.control,
+      clock: s.clock, monotonicClock: () => monotonic });
+    await model.start();
+    const ticks = situation === "incompleto" ? 9 : 10;
+    for (let i = 0; i < ticks; i++) {
+      s.advance(30_000);
+      monotonic += 30_000;
+      model.tick();
+    }
+    if (situation === "expirado") s.advance(60_001);
+    if (situation === "relógio civil em regressão") s.advance(-1);
+    if (situation === "relógio monotônico expirado") monotonic += 60_001;
+    if (situation !== "concluído sem confirmação") model.act({ type: "confirm", blockId: 1 });
+    await model.save();
+    assert.equal(model.getSnapshot().pending, 0);
+    assert.equal(s.storage.getItem(queueKey), null);
+    assert.equal(s.storage.activityWrites, 0);
+    await model.dispose();
+  });
+}
+
+test("confirmação aceita no mesmo passo que conclui o bloco também entra na fila", async () => {
+  const s = setup();
+  await s.model.start();
+  for (let i = 0; i < 9; i++) {
+    s.advance(30_000);
+    s.model.tick();
+  }
+  assert.deepEqual(s.model.getSnapshot().session?.blocks, []);
+  s.storage.beforeWrite = key => {
+    if (key === ACTIVITY_STORAGE_KEY) assert.equal(queued(s.storage).length, 1);
+  };
+  s.advance(30_000);
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  await s.model.dispose();
+});
+
+test("confirmação aceita após recuperar o relógio civil mantém os instantes da fila", async () => {
+  const s = setup();
+  let monotonic = 0;
+  const model = createFocusController({ storage: s.storage, coordinator: s.locks, control: s.control,
+    clock: s.clock, monotonicClock: () => monotonic });
+  await model.start();
+  for (let i = 0; i < 10; i++) {
+    s.advance(30_000);
+    monotonic += 30_000;
+    model.tick();
+  }
+  const completedAt = s.clock();
+  s.advance(-500);
+  monotonic += 1_000;
+  model.act({ type: "confirm", blockId: 1 });
+  assert.equal(s.storage.getItem(queueKey), null);
+  s.advance(500);
+  monotonic += 59_000;
+  s.storage.beforeWrite = key => { if (key === ACTIVITY_STORAGE_KEY) throw new Error("quota"); };
+  model.act({ type: "confirm", blockId: 1 });
+  await model.save();
+  const [entry] = queued(s.storage);
+  assert.equal(entry.block.completedAt, completedAt);
+  assert.equal(entry.block.confirmedAt, completedAt);
+  assert.equal(entry.block.deadline, completedAt + 60_000);
+  await model.dispose();
+});
+
+test("falha de escrita da fila usa o histórico sob lock e comprova o fallback", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.beforeWrite = key => {
+    assert.ok(s.locks.held.has(ACTIVITY_LOCK_NAME));
+    if (key === queueKey) throw new Error("quota da fila");
+    assert.equal(s.storage.getItem(queueKey), null);
+  };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().storageError, "");
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(s.storage.activityWrites, 1);
+  await s.model.dispose();
+});
+
+test("fila salva e histórico indisponível mantêm a pendência ao encerrar, sem crédito", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.beforeWrite = key => { if (key === ACTIVITY_STORAGE_KEY) throw new Error("quota"); };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.end();
+  assert.equal(s.model.getSnapshot().session?.status, "ended");
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.equal(queued(s.storage).length, 1);
+  assert.equal(s.locks.held.size, 0);
+  assert.match(s.model.getSnapshot().storageError, /history: write-failed/);
+  await s.model.dispose();
+  assert.equal(queued(s.storage).length, 1);
+});
+
+test("falha de limpeza concede só o crédito comprovado e retry remove a fila sem outro append", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.beforeWrite = (key, value) => {
+    if (key === queueKey && JSON.parse(value).confirmations.length === 0) throw new Error("limpeza");
+  };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(queued(s.storage).length, 1);
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.match(s.model.getSnapshot().storageError, /limpeza da fila pendente/);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  s.storage.beforeWrite = undefined;
+  await s.model.save();
+  await s.model.save();
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().storageError, "");
+  assert.equal(s.storage.activityWrites, 1);
+  await s.model.dispose();
+});
+
+for (const outcome of ["grava e lança", "omite a gravação"] as const) {
+  test(`resultado incerto do histórico é relido quando o armazenamento ${outcome}`, async () => {
+    const s = setup();
+    await s.model.start();
+    s.block();
+    if (outcome === "grava e lança") {
+      s.storage.afterWrite = key => { if (key === ACTIVITY_STORAGE_KEY) throw new Error("resposta incerta"); };
+    } else {
+      s.storage.beforeWrite = key => { if (key === ACTIVITY_STORAGE_KEY) return "ignore"; };
+    }
+    s.model.act({ type: "confirm", blockId: 1 });
+    await s.model.save();
+    const proven = outcome === "grava e lança";
+    assert.equal(queued(s.storage).length, proven ? 0 : 1);
+    assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, proven ? 1 : 0);
+    if (!proven) assert.match(s.model.getSnapshot().storageError, /unconfirmed-write/);
+    s.storage.beforeWrite = undefined;
+    s.storage.afterWrite = undefined;
+    await s.model.save();
+    assert.equal(s.storage.activityWrites, 1);
+    assert.deepEqual(queued(s.storage), []);
+    await s.model.dispose();
+  });
+}
+
+for (const [raw, error] of [["{", "invalid-json"], ['{"version":99}', "unsupported-version"]] as const) {
+  test(`fila ${error} preserva o bruto e mantém a confirmação em memória`, async () => {
+    const s = setup();
+    await s.model.start();
+    s.block();
+    s.storage.setItem(queueKey, raw);
+    s.model.act({ type: "confirm", blockId: 1 });
+    await s.model.save();
+    assert.equal(s.storage.getItem(queueKey), raw);
+    assert.equal(s.model.getSnapshot().pending, 1);
+    assert.match(s.model.getSnapshot().storageError, new RegExp(error));
+    assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+    s.storage.setItem(queueKey, '{"version":1,"confirmations":[]}');
+    await s.model.save();
+    assert.equal(s.model.getSnapshot().pending, 0);
+    assert.equal(s.storage.activityWrites, 1);
+    await s.model.dispose();
+  });
+}
+
+test("indisponibilidade temporária da leitura permite salvar na mesma instância", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.failRead = true;
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.equal(s.model.getSnapshot().daily, null);
+  s.storage.failRead = false;
+  assert.equal(s.storage.getItem(queueKey), null);
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.storage.activityWrites, 1);
+  await s.model.dispose();
+});
+
+test("save reentrante compartilha o job e uma próxima confirmação é protegida durante a escrita", async () => {
+  const s = setup();
+  const entered = deferred();
+  const gate = deferred();
+  let calls = 0;
+  const model = createFocusController({ storage: s.storage, coordinator: s.locks, control: s.control,
+    clock: s.clock, persist: async sessions => {
+      if (++calls === 1) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return appendActivities(s.storage, sessions, s.locks);
+    } });
+  await model.start();
+  let reentrant: Promise<void> | undefined;
+  model.subscribe(() => {
+    if (model.getSnapshot().saving) reentrant = model.save();
+  });
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  const saving = model.save();
+  assert.equal(reentrant, saving);
+  await entered.promise;
+  const secondStaged = deferred();
+  s.storage.afterWrite = key => {
+    if (key === queueKey && queued(s.storage).length === 2) secondStaged.resolve();
+  };
+  await model.act({ type: "resume" });
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 2 });
+  await secondStaged.promise;
+  assert.equal(reentrant, saving);
+  assert.deepEqual(queued(s.storage).map(entry => entry.block.id), [1, 2]);
+  assert.equal(s.storage.activityWrites, 0);
+  gate.resolve();
+  await saving;
+  assert.equal(calls, 2);
+  assert.equal(s.storage.activityWrites, 2);
+  assert.deepEqual(queued(s.storage), []);
+  await model.dispose();
+});
+
+test("dispose permite concluir a escrita solicitada e deixa a próxima confirmação na fila", async () => {
+  const s = setup();
+  const entered = deferred();
+  const gate = deferred();
+  let calls = 0;
+  const model = createFocusController({ storage: s.storage, coordinator: s.locks, control: s.control,
+    clock: s.clock, persist: async sessions => {
+      calls++;
+      entered.resolve();
+      await gate.promise;
+      return appendActivities(s.storage, sessions, s.locks);
+    } });
+  let notifications = 0;
+  model.subscribe(() => notifications++);
+  await model.start();
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  const saving = model.save();
+  await entered.promise;
+  await model.act({ type: "resume" });
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  const staged = deferred();
+  s.storage.afterWrite = key => {
+    if (key === queueKey && queued(s.storage).length === 2) staged.resolve();
+  };
+  model.act({ type: "confirm", blockId: 2 });
+  await staged.promise;
+  const before = notifications;
+  await model.dispose();
+  assert.equal(s.locks.held.size, 0);
+  gate.resolve();
+  await saving;
+  await model.save();
+  await model.recoverPending();
+  assert.equal(calls, 1);
+  assert.equal(notifications, before);
+  assert.deepEqual(queued(s.storage).map(entry => entry.block.id), [2]);
+  assert.equal(s.storage.activityWrites, 1);
+});
+
+for (const nextDay of [false, true]) {
+  test(`recuperação explícita em nova instância sem adquirir sessão ${nextDay ? "após a virada" : "na mesma data"}`, async () => {
+    const s = setup("2026-11-05T02:45:00Z");
+    await s.model.start(10);
+    s.block(10);
+    s.storage.beforeWrite = key => { if (key === ACTIVITY_STORAGE_V2_KEY) throw new Error("quota"); };
+    s.model.act({ type: "confirm", blockId: 1 });
+    await s.model.save();
+    const [entry] = queued(s.storage);
+    const previousGoal = s.storage.getItem(DAILY_GOAL_STORAGE_KEY);
+    await s.model.dispose();
+    if (nextDay) s.advance(300_000);
+    s.storage.beforeWrite = undefined;
+    const requestCount = s.locks.requests.length;
+    const model = createFocusController({ storage: s.storage, clock: s.clock,
+      control: createFocusControl(s.locks), coordinator: s.locks });
+    model.refresh();
+    assert.equal(s.storage.activityWrites, 0);
+    const recovery = model.recoverPending();
+    assert.equal(model.recoverPending(), recovery);
+    await recovery;
+    assert.deepEqual(s.locks.requests.slice(requestCount), [ACTIVITY_LOCK_NAME]);
+    assert.equal(model.getSnapshot().session, null);
+    assert.equal(model.getSnapshot().daily?.confirmedBlocks, nextDay ? 0 : 1);
+    assert.deepEqual(queued(s.storage), []);
+    const [official] = readActivities(s.storage).evidence;
+    assert.equal(official.sessionId, entry.sessionId);
+    assert.deepEqual(official.block, entry.block);
+    assert.equal(s.storage.getItem(DAILY_GOAL_STORAGE_KEY), previousGoal);
+    assert.equal(s.storage.activityWrites, 1);
+    await model.dispose();
+  });
+}
+
+test("o fallback exige lockedAt original, mesmo com duração oficial idêntica", async () => {
+  const s = setup();
+  await s.model.start(10);
+  const original = s.storage.getItem(DAILY_GOAL_STORAGE_KEY)!;
+  const replacement = JSON.parse(original);
+  replacement.goals[TEST_DATE].lockedAt += 1;
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, JSON.stringify(replacement));
+  s.block(10);
+  s.storage.beforeWrite = key => { if (key === queueKey) throw new Error("quota"); };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.match(s.model.getSnapshot().storageError, /goal-mismatch.*Proteção local não comprovada/);
+  assert.equal(s.storage.activityWrites, 0);
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, original);
+  s.storage.beforeWrite = undefined;
+  await s.model.save();
+  assert.equal(s.storage.activityWrites, 1);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  await s.model.dispose();
+});
+
+test("conflito de identidade com o histórico mantém a fila e o histórico original", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  const session = s.model.getSnapshot().session!;
+  const [block] = session.blocks;
+  assert.ok((await appendActivities(s.storage, [{
+    ...session, blocks: [{ ...block, confirmedAt: block.completedAt + 1 }],
+  }], s.locks)).ok);
+  const history = s.storage.data;
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.match(s.model.getSnapshot().storageError, /history: conflict/);
+  assert.equal(s.model.getSnapshot().pending, 1);
+  assert.equal(queued(s.storage)[0].block.blockId, block.blockId);
+  assert.equal(s.storage.data, history);
+  assert.equal(s.storage.activityWrites, 1);
+  await s.model.dispose();
+});
+
+test("fila e fallback em memória coexistem e cada confirmação mantém sua identidade no retry", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.beforeWrite = (key, value) => {
+    if (key === ACTIVITY_STORAGE_KEY || (key === queueKey && JSON.parse(value).confirmations.length === 2)) {
+      throw new Error("quota seletiva");
+    }
+  };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  await s.model.act({ type: "resume" });
+  s.block();
+  s.model.act({ type: "confirm", blockId: 2 });
+  await s.model.save();
+  const ids = s.model.getSnapshot().session!.blocks.map(block => block.blockId);
+  assert.deepEqual(queued(s.storage).map(entry => entry.block.blockId), [ids[0]]);
+  assert.equal(s.model.getSnapshot().pending, 2);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.beforeWrite = undefined;
+  await s.model.save();
+  await s.model.save();
+  assert.deepEqual(readActivities(s.storage).evidence.map(entry => entry.block.blockId), ids);
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 2);
+  await s.model.dispose();
+});
+
+test("duas instâncias leem a mesma pendência e o lock oficial produz um único crédito", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  s.storage.beforeWrite = key => { if (key === ACTIVITY_STORAGE_KEY) throw new Error("quota"); };
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  await s.model.dispose();
+  s.storage.beforeWrite = undefined;
+
+  const bothRequested = deferred();
+  const release = deferred();
+  let requests = 0;
+  let tail = release.promise;
+  const coordinator = {
+    request<T>(name: string, options: { mode: "exclusive" }, operation: () => T) {
+      assert.equal(name, ACTIVITY_LOCK_NAME);
+      const job = tail.then(() => s.locks.request(name, options, operation));
+      tail = job.then(() => {}, () => {});
+      if (++requests === 2) bothRequested.resolve();
+      return job;
+    },
+  };
+  const options = { storage: s.storage, clock: s.clock, coordinator };
+  const first = createFocusController(options);
+  const second = createFocusController(options);
+  const saving = [first.recoverPending(), second.recoverPending()];
+  await bothRequested.promise;
+  assert.equal(queued(s.storage).length, 1);
+  assert.equal(s.storage.activityWrites, 0);
+  release.resolve();
+  await Promise.all(saving);
+  assert.equal(requests, 2);
+  assert.equal(s.storage.activityWrites, 1);
+  assert.deepEqual(queued(s.storage), []);
+  for (const model of [first, second]) {
+    assert.equal(model.getSnapshot().session, null);
+    assert.equal(model.getSnapshot().storageError, "");
+    assert.equal(model.getSnapshot().daily?.confirmedBlocks, 1);
+    await model.dispose();
+  }
+  assert.equal(s.locks.held.size, 0);
 });
