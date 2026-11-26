@@ -2,31 +2,27 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createFocusController, type FocusController, type FocusView } from "./focus-controller";
-import { connectFocusRuntime, hasUnsavedFocusProgress, retryFocusConfirmations } from "./focus-runtime";
-import { ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY } from "./activity-store";
-import { PENDING_CONFIRMATIONS_STORAGE_KEY } from "./pending-confirmations-store";
-import { DAILY_GOAL_STORAGE_KEY } from "./daily-goal-reader";
+import { connectFocusRuntime, createFocusStorageChannel, hasUnsavedFocusProgress, isFocusStorageChange, retryFocusConfirmations } from "./focus-runtime";
 import { dailyGoalDateAt, type BlockMinutes } from "./daily-goal";
-import { readGoalSelection, saveGoalSelection, type DailyGoalSelection } from "./daily-goal-selection";
+import { saveGoalSelection, type DailyGoalSelection } from "./daily-goal-selection";
 
-const storage = {
+const storageChannel = createFocusStorageChannel({
   getItem: (key: string) => window.localStorage.getItem(key),
   setItem: (key: string, value: string) => window.localStorage.setItem(key, value),
-};
-const observedStorageKeys = new Set([
-  ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, DAILY_GOAL_STORAGE_KEY, PENDING_CONFIRMATIONS_STORAGE_KEY,
-]);
+});
 
 export function useFocusSession() {
-  const current = useRef<FocusController | null>(null);
+  const current = useRef<{ controller: FocusController; storage: ReturnType<typeof storageChannel.open>["storage"] } | null>(null);
   // HTML inicial idêntico no servidor e na hidratação; relógio/storage só no efeito.
   const [snapshot, setSnapshot] = useState<{ view: FocusView; selection: DailyGoalSelection } | null>(null);
   const selecting = useRef(false);
   const [savingGoal, setSavingGoal] = useState(false);
   const [goalError, setGoalError] = useState<{ date: string; message: string } | null>(null);
   useEffect(() => {
+    const { storage, subscribe } = storageChannel.open();
     const controller = createFocusController({ storage, canActivate: () => document.visibilityState === "visible" });
-    current.current = controller;
+    current.current = { controller, storage };
+    selecting.current = false;
     function needsExitWarning() {
       const now = Date.now();
       return hasUnsavedFocusProgress(controller.getSnapshot(), {
@@ -48,7 +44,7 @@ export function useFocusSession() {
         if (needsWarning) window.addEventListener("beforeunload", beforeUnload);
         else window.removeEventListener("beforeunload", beforeUnload);
       }
-      setSnapshot({ view, selection: readGoalSelection(storage, view.now) });
+      setSnapshot({ view, selection: view.selection });
     });
     const disconnect = connectFocusRuntime(controller, {
       visible: () => document.visibilityState === "visible",
@@ -61,14 +57,18 @@ export function useFocusSession() {
         return () => document.removeEventListener("visibilitychange", callback);
       },
       onHistory(callback) {
+        const stopLocal = subscribe(callback);
         const listener = (event: StorageEvent) => {
-          if (event.key !== null && !observedStorageKeys.has(event.key)) return;
+          if (!isFocusStorageChange(event.key)) return;
           let localStorage: Storage;
           try { localStorage = window.localStorage; } catch { return; }
           if (event.storageArea === localStorage) callback();
         };
         window.addEventListener("storage", listener);
-        return () => window.removeEventListener("storage", listener);
+        return () => {
+          stopLocal();
+          window.removeEventListener("storage", listener);
+        };
       },
     });
     const navigation = (event: MouseEvent) => {
@@ -87,7 +87,7 @@ export function useFocusSession() {
     const detach = () => {
       unsubscribe();
       disconnect();
-      if (current.current === controller) current.current = null;
+      if (current.current?.controller === controller) current.current = null;
       window.removeEventListener("beforeunload", beforeUnload);
       document.removeEventListener("click", navigation, true);
     };
@@ -106,9 +106,10 @@ export function useFocusSession() {
   return { snapshot, savingGoal,
     goalError: goalError?.date === snapshot?.selection.goal?.date ? goalError?.message ?? "" : "",
     async selectGoal(minutes: BlockMinutes) {
-      const controller = current.current;
+      const mounted = current.current;
       const goal = snapshot?.selection.goal;
-      if (!controller || !goal || goal.locked || selecting.current) return;
+      if (!mounted || !goal || goal.locked || selecting.current) return;
+      const { controller, storage } = mounted;
       const { acquiring, ending } = controller.getSnapshot();
       if (acquiring || ending) return;
       selecting.current = true;
@@ -116,9 +117,9 @@ export function useFocusSession() {
       setGoalError(null);
       try {
         const message = await saveGoalSelection(storage, goal.date, minutes);
-        if (current.current === controller && message) setGoalError({ date: goal.date, message });
+        if (current.current?.controller === controller && message) setGoalError({ date: goal.date, message });
       } finally {
-        if (current.current === controller) {
+        if (current.current?.controller === controller) {
           selecting.current = false;
           setSavingGoal(false);
           controller.refresh();
@@ -126,7 +127,7 @@ export function useFocusSession() {
       }
     },
     async start() {
-      const controller = current.current;
+      const controller = current.current?.controller;
       if (!controller || selecting.current || !snapshot?.selection.goal || document.visibilityState !== "visible") return;
       setGoalError(null);
       try {
@@ -141,22 +142,22 @@ export function useFocusSession() {
       await controller.start();
       if (document.visibilityState !== "visible") controller.act({ type: "visibility-lost" });
     },
-    pause: () => current.current?.act({ type: "pause" }),
+    pause: () => current.current?.controller.act({ type: "pause" }),
     resume: () => {
-      if (!selecting.current && snapshot?.selection.goal) return current.current?.act({ type: "resume" });
+      if (!selecting.current && snapshot?.selection.goal) return current.current?.controller.act({ type: "resume" });
     },
     confirm() {
-      const controller = current.current;
+      const controller = current.current?.controller;
       const block = controller?.getSnapshot().session?.blocks.at(-1);
       if (block && document.visibilityState === "visible") controller?.act({ type: "confirm", blockId: block.id });
     },
-    end: () => current.current?.end(),
+    end: () => current.current?.controller.end(),
     retry: () => {
-      if (current.current) return retryFocusConfirmations(current.current);
+      if (current.current) return retryFocusConfirmations(current.current.controller);
     },
     refresh: () => {
       setGoalError(null);
-      current.current?.refresh();
+      current.current?.controller.refresh();
     },
   };
 }

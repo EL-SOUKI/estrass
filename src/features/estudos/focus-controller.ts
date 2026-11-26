@@ -4,6 +4,7 @@ import { activitiesToFocusSessions, enqueuePendingConfirmation, hasOfficialConfi
 import { DAILY_GOAL_TIME_ZONE, dailyGoalDateAt, DEFAULT_BLOCK_MINUTES, type BlockMinutes } from "./daily-goal";
 import { readPendingConfirmations, type PendingConfirmation } from "./pending-confirmations-store";
 import { lockDailyGoal, readDailyGoal, selectDailyGoal } from "./daily-goal-store";
+import { projectGoalSelection, type DailyGoalSelection } from "./daily-goal-selection";
 import { validateStudyDay, type StudyDayResult } from "./validate-study-day";
 
 export const STUDY_TIME_ZONE = DAILY_GOAL_TIME_ZONE;
@@ -24,6 +25,7 @@ export interface FocusView {
   readonly confirmations: readonly ConfirmationStatus[];
   readonly queueIssue: QueueIssue | null;
   readonly historyUnavailable: boolean;
+  readonly selection: DailyGoalSelection;
   readonly daily: StudyDayResult | null;
   readonly storageError: string;
   readonly controlError: string;
@@ -71,9 +73,14 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   let queueIssue: QueueIssue | null = null;
   const queued = new Map<string, PendingConfirmation>();
   const listeners = new Set<() => void>();
+  let dataDate: string | null | undefined;
+  let projectDaily: ((now: number) => StudyDayResult) | undefined;
+  let confirmationTimes: number[] = [];
+  let lastCreditedAt = -Infinity;
+  let nextCreditAt = Infinity;
   let view: FocusView = { session: null, now: clock(), acquiring: false, ending: false,
     saving: false, pending: 0, confirmations: [], queueIssue: null, historyUnavailable: false,
-    daily: null, storageError: "", controlError: "", releaseFailed: false };
+    daily: null, selection: { goal: null, error: "" }, storageError: "", controlError: "", releaseFailed: false };
 
   function confirmationStatuses(): ConfirmationStatus[] {
     const statuses: ConfirmationStatus[] = [];
@@ -108,11 +115,26 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   function update(patch: Partial<FocusView>) {
     view = { ...view, ...patch, saving: saveJob !== null || recoveryJob !== null, pending: pending.size,
       confirmations: confirmationStatuses(), queueIssue };
+    publish();
+  }
+  function publish() {
     if (!disposed) listeners.forEach(listener => listener());
   }
+  function civilDate(now: number) {
+    try { return dailyGoalDateAt(now); } catch { return null; }
+  }
+  function observedClock() {
+    try { return clock(); } catch { return Number.NaN; }
+  }
   function refresh() {
-    if (disposed) return;
-    const now = clock();
+    if (!disposed) refreshData(observedClock());
+  }
+  function refreshData(now: number, session = view.session, date = civilDate(now)) {
+    dataDate = date;
+    projectDaily = undefined;
+    confirmationTimes = [];
+    lastCreditedAt = -Infinity;
+    nextCreditAt = Infinity;
     let daily: StudyDayResult | null = null;
     let error: string | undefined;
     const queue = readPendingConfirmations(storage);
@@ -142,17 +164,57 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         failures.delete(id);
       }
     }
-    try {
-      const date = dailyGoalDateAt(now);
+    let selection: DailyGoalSelection = {
+      goal: null, error: "Não foi possível identificar a data de hoje. Confira o relógio do dispositivo.",
+    };
+    if (date === null) error = "invalid-clock";
+    else {
       const goal = readDailyGoal(storage, date);
+      selection = projectGoalSelection(goal, result);
       if (!goal.ok) error = goal.error;
       else if (!result.ok) error = result.error;
-      else daily = validateStudyDay({ date, now, timeZone: STUDY_TIME_ZONE,
-        sessions: activitiesToFocusSessions(result.evidence), goal: resolveGoalForActivities(goal.goal, result.evidence) });
-    } catch { error = "invalid-clock"; }
-    update({ now, daily, historyUnavailable: error !== undefined, storageError: error
+      else {
+        const today = result.evidence.filter(({ block }) => block.date === date);
+        const sessions = activitiesToFocusSessions(today);
+        const effective = selection.goal ?? goal.goal;
+        projectDaily = instant => validateStudyDay({ date, now: instant, timeZone: STUDY_TIME_ZONE,
+          sessions, goal: effective });
+        // Um ajuste do relógio pode retirar ou restabelecer crédito no mesmo dia.
+        confirmationTimes = today.map(({ block }) => block.confirmedAt);
+        daily = projectAt(now);
+      }
+    }
+    update({ now, session, selection, daily, historyUnavailable: error !== undefined, storageError: error
       ? `Não foi possível carregar o histórico (${error}). O progresso diário está indisponível; nenhum dado foi apagado.`
       : persistenceError });
+  }
+  function projectAt(now: number) {
+    lastCreditedAt = -Infinity;
+    nextCreditAt = Infinity;
+    for (const time of confirmationTimes) {
+      if (time <= now) lastCreditedAt = Math.max(lastCreditedAt, time);
+      else nextCreditAt = Math.min(nextCreditAt, time);
+    }
+    return projectDaily?.(now) ?? null;
+  }
+  function updateTime(now: number, session: FocusSession | null, reconcile: boolean) {
+    const date = civilDate(now);
+    if (reconcile || (dataDate !== undefined && date !== dataDate)) {
+      refreshData(now, session, date);
+      return;
+    }
+    const previous = view.session;
+    const previousNow = view.now;
+    const previousDaily = view.daily;
+    const daily = now < lastCreditedAt || now >= nextCreditAt ? projectAt(now) : previousDaily;
+    view = { ...view, now, session, daily };
+    // Mesmo em pausa, o motor observa cada tick para detectar regressões e lacunas.
+    // A UI só precisa receber as mudanças visíveis, incluindo a janela de confirmação.
+    if (daily !== previousDaily || session?.status !== previous?.status
+      || session?.date !== previous?.date || session?.clockRecoveryAt !== previous?.clockRecoveryAt
+      || session?.partialMs !== previous?.partialMs
+      || (session?.status === "confirming" && (now !== previousNow
+        || session.confirmationTiming?.observedAt !== previous?.confirmationTiming?.observedAt))) publish();
   }
   function failureMessage(result: Extract<PendingConfirmationRecoveryResult, { ok: false }>) {
     if (result.stage === "cleanup") {
@@ -260,10 +322,10 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     update({});
     return recoveryJob;
   }
-  function transition(action: FocusAction, observedAt?: number) {
+  function transition(action: FocusAction, observedAt?: number, reconcile = false) {
     if (disposed || view.ending || !view.session || view.session.status === "ended") return;
+    const now = observedAt ?? observedClock();
     try {
-      const now = observedAt ?? clock();
       const previous = view.session;
       const next = transitionFocusSession(previous, action, () => now, undefined, monotonicClock());
       if (action.type === "confirm" && sessionOrigin && next.sessionId) {
@@ -286,13 +348,15 @@ export function createFocusController({ storage, clock = Date.now, control = cre
           entry.staging = stage(entry);
         }
       }
-      update({ session: next, now });
+      if (action.type === "tick") updateTime(now, next, reconcile);
+      else update({ session: next, now });
       if (action.type === "confirm") void save();
     } catch {
       // Um relógio inválido não deve manter uma sessão aparentemente ativa.
       ++generation;
       update({ session: { ...view.session!, status: "ended" }, acquiring: false, ending: true,
         controlError: "Não foi possível atualizar a sessão. Ela foi encerrada por segurança." });
+      if (action.type === "tick") updateTime(now, view.session, reconcile);
       void releaseControl().finally(() => update({ ending: false }));
     }
   }
@@ -361,8 +425,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       locked.goal.blockMinutes === DEFAULT_BLOCK_MINUTES ? undefined : locked.goal.blockMinutes);
     const { blockMinutes, lockedAt } = locked.goal;
     sessionOrigin = { goal: { date, blockMinutes, lockedAt }, startedAt: now };
-    update({ session: transitionFocusSession(initial, { type: "start" }, () => now), now, controlError: "" });
-    refresh();
+    refreshData(now, transitionFocusSession(initial, { type: "start" }, () => now));
   }
 
   async function start(requestedMinutes?: BlockMinutes) {
@@ -384,6 +447,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       if (!isCurrent(token)) return;
       update({ controlError: error instanceof Error ? error.message : "Não foi possível iniciar a sessão." });
       await releaseControl();
+      if (isCurrent(token)) refresh();
     } finally {
       if (isCurrent(token)) update({ acquiring: false });
     }
@@ -416,7 +480,10 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     update({ acquiring: true, controlError: "" });
     try { await activate(token, now); }
     catch (error) {
-      if (isCurrent(token)) update({ controlError: error instanceof Error ? error.message : "Não foi possível retomar a sessão." });
+      if (isCurrent(token)) {
+        update({ controlError: error instanceof Error ? error.message : "Não foi possível retomar a sessão." });
+        refresh();
+      }
     } finally {
       if (isCurrent(token)) update({ acquiring: false });
     }
@@ -434,10 +501,14 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       await save();
     } finally { update({ ending: false }); }
   }
-  function tick() {
+  function tick(reconcile = false) {
     if (disposed) return;
-    transition({ type: "tick" });
-    refresh();
+    const now = observedClock();
+    if (view.session && view.session.status !== "ended" && !view.ending) {
+      transition({ type: "tick" }, now, reconcile);
+    } else {
+      updateTime(now, view.session, reconcile);
+    }
   }
   async function dispose() {
     if (disposed) return;
@@ -446,6 +517,8 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     listeners.clear();
     if (view.session && view.session.status !== "ended") transition({ type: "end" });
     disposed = true;
+    projectDaily = undefined;
+    confirmationTimes = [];
     ++generation;
     const result = await control.dispose();
     if (!result.ok) update({ controlError: controlMessages[result.error], releaseFailed: true });

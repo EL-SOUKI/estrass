@@ -25,7 +25,7 @@ const queuePath = "./pending-confirmations-store.ts";
 const { PENDING_CONFIRMATIONS_STORAGE_KEY, readPendingConfirmations }: typeof import("./pending-confirmations-store") = await import(queuePath);
 const lockPath = "./focus-lock.ts";
 const { createFocusController }: typeof import("./focus-controller") = await import(controllerPath);
-const { connectFocusRuntime, hasUnsavedFocusProgress, retryFocusConfirmations }: typeof import("./focus-runtime") = await import(runtimePath);
+const { connectFocusRuntime, createFocusStorageChannel, hasUnsavedFocusProgress, isFocusStorageChange, retryFocusConfirmations }: typeof import("./focus-runtime") = await import(runtimePath);
 const { createFocusSession, transitionFocusSession }: typeof import("./focus-session") = await import(motorPath);
 const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("./activity-store") = await import(storagePath);
 const { createFocusControl, FOCUS_LOCK_NAME }: typeof import("./focus-lock") = await import(lockPath);
@@ -73,12 +73,16 @@ class Storage implements ActivityStorage {
     if (value === null) this.records.delete(ACTIVITY_STORAGE_KEY);
     else this.records.set(ACTIVITY_STORAGE_KEY, value);
   }
+  removeItem(key: string) { this.records.delete(key); }
+  clear() { this.records.clear(); }
+  readonly reads = new Map<string, number>();
   failRead = false;
   fail = false;
   activityWrites = 0;
   beforeWrite?: (key: string, value: string) => "ignore" | void;
   afterWrite?: (key: string) => void;
   getItem(key: string) {
+    this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
     if (this.failRead) throw new Error("leitura indisponível");
     return this.records.get(key) ?? null;
   }
@@ -1911,4 +1915,240 @@ test("desmontagem imediata cancela a recuperação antes de solicitar qualquer l
   assert.equal(s.locks.requests.length, requests);
   assert.equal(s.storage.activityWrites, 0);
   assert.equal(queued(s.storage).length, 1);
+});
+
+for (const state of ["idle", "active", "paused"] as const) {
+  test(`60 ticks de ${state} não leem armazenamento nem recalculam seleção e fila`, async () => {
+    const s = setup();
+    const mounted = mountStudy(s.model);
+    if (state !== "idle") await s.model.start();
+    if (state === "paused") s.model.act({ type: "pause" });
+    const before = s.model.getSnapshot();
+    let notifications = 0;
+    const unsubscribe = s.model.subscribe(() => { notifications++; });
+    s.storage.reads.clear();
+    for (let i = 0; i < 60; i++) {
+      s.advance(1_000);
+      s.model.tick();
+    }
+    const after = s.model.getSnapshot();
+    assert.deepEqual([...s.storage.reads], []);
+    assert.equal(after.now, before.now + 60_000);
+    assert.equal(after.selection, before.selection);
+    assert.equal(after.confirmations, before.confirmations);
+    assert.equal(after.daily, before.daily);
+    assert.equal(after.session?.partialMs ?? 0, state === "active" ? 60_000 : 0);
+    assert.equal(notifications, state === "active" ? 60 : 0);
+    unsubscribe();
+    mounted.disconnect();
+  });
+}
+
+test("o prazo monotônico ainda expira após regressão civil, sem consultar armazenamento", async () => {
+  const s = setup();
+  await s.model.start();
+  s.block();
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+  s.storage.reads.clear();
+  s.advance(-120_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+  assert.ok(s.model.getSnapshot().session?.clockRecoveryAt);
+  for (let i = 0; i < 60; i++) {
+    s.advance(1_000);
+    s.model.tick();
+  }
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+  s.advance(1_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.deepEqual([...s.storage.reads], []);
+  assert.equal(s.storage.activityWrites, 0);
+  await s.model.dispose();
+});
+
+test("virada civil e regressão através da meia-noite reconciliam a data sem alterar a regra de retomada", async () => {
+  const s = setup("2026-11-05T02:59:59Z");
+  await s.model.start();
+  s.storage.reads.clear();
+  s.advance(1_000);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().selection.goal?.date, "2026-11-05");
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  assert.equal(s.storage.reads.get(ACTIVITY_STORAGE_KEY), 1);
+  assert.equal(s.storage.reads.get(PENDING_CONFIRMATIONS_STORAGE_KEY), 1);
+  s.storage.reads.clear();
+  s.advance(-1_000);
+  s.model.tick();
+  const { selection, session } = s.model.getSnapshot();
+  assert.equal(selection.goal?.date, TEST_DATE);
+  assert.equal(session?.date, "2026-11-05");
+  assert.equal(session?.clockRecoveryAt, s.clock() + 1_000);
+  assert.equal(s.storage.reads.get(DAILY_GOAL_STORAGE_KEY), 1);
+  await s.model.act({ type: "resume" });
+  assert.equal(s.model.getSnapshot().session?.status, "paused");
+  await s.model.dispose();
+});
+
+test("crédito do mesmo dia acompanha o instante de confirmação sem reler o histórico", async () => {
+  const s = setup();
+  await appendActivities(s.storage, [confirmedSession(s.clock() - 299_999)], s.locks);
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.reads.clear();
+  s.advance(1);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  s.advance(-1);
+  s.model.tick();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 0);
+  assert.deepEqual([...s.storage.reads], []);
+  await s.model.dispose();
+});
+
+test("eventos externos publicam seleção, bloqueio e histórico e reconhecem remoção e clear", async () => {
+  const s = setup();
+  const mounted = mountStudy(s.model);
+  const observer = createFocusController({ storage: s.storage, clock: s.clock });
+  const other = mountStudy(observer);
+  const options = { clock: s.clock, coordinator: s.locks };
+  const dispatch = (key: string | null) => {
+    if (isFocusStorageChange(key)) other.externalStorageChanged();
+  };
+  await selectDailyGoal(s.storage, TEST_DATE, 10, options);
+  dispatch("irrelevante");
+  assert.equal(observer.getSnapshot().selection.goal?.blockMinutes, 5);
+  dispatch(DAILY_GOAL_STORAGE_KEY);
+  assert.equal(observer.getSnapshot().selection.goal?.blockMinutes, 10);
+  await s.model.start();
+  dispatch(DAILY_GOAL_STORAGE_KEY);
+  assert.equal(observer.getSnapshot().selection.goal?.locked, true);
+  s.block(10);
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(observer.getSnapshot().daily?.confirmedBlocks, 0);
+  dispatch(ACTIVITY_STORAGE_V2_KEY);
+  assert.equal(observer.getSnapshot().daily?.confirmedBlocks, 1);
+  s.storage.removeItem(ACTIVITY_STORAGE_V2_KEY);
+  dispatch(ACTIVITY_STORAGE_V2_KEY);
+  assert.equal(observer.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.failRead = true;
+  dispatch(null);
+  assert.equal(observer.getSnapshot().selection.goal, null);
+  assert.equal(observer.getSnapshot().historyUnavailable, true);
+  s.storage.failRead = false;
+  observer.refresh();
+  assert.equal(observer.getSnapshot().selection.goal?.locked, true);
+  s.storage.clear();
+  dispatch(null);
+  assert.equal(observer.getSnapshot().selection.goal?.locked, false);
+  mounted.disconnect();
+  other.disconnect();
+});
+
+test("retorno da visibilidade reconcilia dados mesmo sem evento storage", async () => {
+  const s = setup();
+  let visible = false;
+  let tick!: () => void;
+  let visibility!: () => void;
+  const disconnect = connectFocusRuntime(s.model, {
+    visible: () => visible,
+    everySecond(callback) { tick = callback; return () => {}; },
+    onVisibility(callback) { visibility = callback; return () => {}; },
+    onHistory: () => () => {},
+  });
+  await selectDailyGoal(s.storage, TEST_DATE, 20, { clock: s.clock, coordinator: s.locks });
+  s.storage.reads.clear();
+  tick();
+  assert.deepEqual([...s.storage.reads], []);
+  assert.equal(s.model.getSnapshot().selection.goal?.blockMinutes, 5);
+  visible = true;
+  visibility();
+  assert.equal(s.model.getSnapshot().selection.goal?.blockMinutes, 20);
+  assert.equal(s.storage.reads.get(ACTIVITY_STORAGE_KEY), 1);
+  disconnect();
+});
+
+test("gravação tardia da instância descartada atualiza nova montagem na mesma aba", async () => {
+  const s = setup();
+  const channel = createFocusStorageChannel(s.storage);
+  const first = channel.open();
+  const second = channel.open();
+  const release = deferred();
+  const entered = deferred();
+  const oldControl = createFocusControl(s.locks);
+  const old = createFocusController({ storage: first.storage, clock: s.clock,
+    control: oldControl, coordinator: s.locks,
+    async persist(sessions) {
+      entered.resolve();
+      await release.promise;
+      return appendActivities(first.storage, sessions, s.locks);
+    } });
+  const attach = (model: ReturnType<typeof createFocusController>, client: typeof first) =>
+    connectFocusRuntime(model, { visible: () => true, everySecond: () => () => {},
+      onVisibility: () => () => {}, onHistory: client.subscribe });
+  const detach = attach(old, first);
+  await old.start();
+  for (let i = 0; i < 10; i++) {
+    s.advance(30_000);
+    old.tick();
+  }
+  old.act({ type: "confirm", blockId: 1 });
+  const save = old.save();
+  await entered.promise;
+  let afterDetach = 0;
+  old.subscribe(() => { afterDetach++; });
+  detach();
+  await oldControl.dispose();
+  assert.equal(s.locks.held.has(FOCUS_LOCK_NAME), false);
+
+  const fresh = createFocusController({ storage: second.storage, clock: s.clock,
+    control: createFocusControl(s.locks), coordinator: s.locks });
+  // A nova montagem encontra a proteção e tenta recuperar sob o mesmo lock oficial.
+  s.storage.beforeWrite = key => {
+    if (key === ACTIVITY_STORAGE_KEY) throw new Error("quota transitória");
+  };
+  const disconnect = attach(fresh, second);
+  await fresh.recoverPending();
+  assert.equal(fresh.getSnapshot().daily?.confirmedBlocks, 0);
+  s.storage.beforeWrite = undefined;
+  release.resolve();
+  await save;
+  assert.equal(afterDetach, 0);
+  assert.equal(fresh.getSnapshot().daily?.confirmedBlocks, 1);
+  await retryFocusConfirmations(fresh);
+  assert.equal(fresh.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.equal(s.storage.activityWrites, 1);
+  assert.deepEqual(queued(s.storage), []);
+  disconnect();
+});
+
+test("snapshot de apresentação anterior à corrupção não autoriza gravação sob lock", async () => {
+  const s = setup();
+  await s.model.start();
+  assert.equal(s.model.getSnapshot().historyUnavailable, false);
+  s.storage.data = "{corrompido";
+  s.storage.reads.clear();
+  s.block();
+  assert.deepEqual([...s.storage.reads], []);
+  assert.equal(s.model.getSnapshot().session?.status, "confirming");
+
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  assert.ok(s.locks.requests.includes(ACTIVITY_LOCK_NAME));
+  assert.equal(s.model.getSnapshot().historyUnavailable, true);
+  assert.equal(s.model.getSnapshot().daily, null);
+  assert.equal(s.storage.activityWrites, 0);
+  assert.equal(s.storage.data, "{corrompido");
+  assert.equal(queued(s.storage).length, 1);
+
+  s.storage.data = null;
+  await retryFocusConfirmations(s.model);
+  await retryFocusConfirmations(s.model);
+  assert.equal(s.storage.activityWrites, 1);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
+  assert.deepEqual(queued(s.storage), []);
+  await s.model.dispose();
 });
