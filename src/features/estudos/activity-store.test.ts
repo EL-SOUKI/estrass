@@ -1117,3 +1117,161 @@ test("recuperação trata lock indisponível ou recusado antes de consultar arma
   assert.equal(storage.reads.length, 0);
   assert.equal(storage.writes, 0);
 });
+
+function countGoalDecodes(storage: MemoryStorage, operation: () => void): number {
+  const parse = JSON.parse;
+  const raw = storage.data.get(goalKey);
+  let decodes = 0;
+  JSON.parse = (value, reviver) => {
+    if (value === raw) decodes++;
+    return parse(value, reviver);
+  };
+  try { operation(); }
+  finally { JSON.parse = parse; }
+  return decodes;
+}
+
+for (const mode of ["empty", "v1", "v2", "mixed"] as const) {
+  test(`leitura ${mode} consulta as metas apenas quando há evidência v2`, () => {
+    const storage = new MemoryStorage();
+    const v1 = pendingEntry(1, "2026-11-03");
+    const v2 = pendingEntry(2);
+    storage.data.set(goalKey, JSON.stringify({ version: 1, goals: {
+      [v2.goal.date]: { blockMinutes: v2.goal.blockMinutes, lockedAt: v2.goal.lockedAt },
+    } }));
+    for (const entry of [v1, v2]) {
+      if (mode !== "mixed" && mode !== `v${entry.evidenceVersion}`) continue;
+      const { sessionId, timeZone, blocks } = pendingSession(entry);
+      storage.data.set(entry.evidenceVersion === 1 ? key : v2Key, JSON.stringify({
+        version: entry.evidenceVersion, evidence: [{ sessionId, timeZone, block: blocks[0] }],
+      }));
+    }
+    const usesGoals = mode === "v2" || mode === "mixed";
+    assert.equal(countGoalDecodes(storage, () => {
+      const result = readActivities(storage);
+      assert.equal(result.ok, true);
+      assert.equal(result.evidence.length, mode === "empty" ? 0 : mode === "mixed" ? 2 : 1);
+    }), Number(usesGoals));
+    assert.deepEqual(storage.reads, [key, v2Key, ...(usesGoals ? [goalKey] : [])]);
+    assert.equal(storage.writes, 0);
+  });
+}
+
+test("64 datas e cópias de dois blocos por meta usam uma decodificação e nenhum crédito adicional", () => {
+  const storage = new MemoryStorage();
+  const days = Array.from({ length: 64 }, (_, i) =>
+    new Date(Date.UTC(2026, 8, 1 + i)).toISOString().slice(0, 10));
+  const entries = days.map(date => pendingEntry(2, date));
+  const evidence = entries.flatMap(({ sessionId, timeZone, block }) => {
+    const record = { sessionId, timeZone, block };
+    const next = { ...record, block: { ...block, id: 2, blockId: block.blockId + "-2",
+      completedAt: block.completedAt + 600_000, deadline: block.deadline + 600_000,
+      confirmedAt: block.confirmedAt + 600_000 } };
+    return [record, next, { ...record, block: { ...block, id: 3 } }];
+  });
+  const goals = Object.fromEntries(entries.map(({ goal }) => [goal.date,
+    { blockMinutes: goal.blockMinutes, lockedAt: goal.lockedAt }]));
+  const raw = JSON.stringify({ version: 2, evidence });
+  storage.data.set(v2Key, raw);
+  storage.data.set(goalKey, JSON.stringify({ version: 1, goals }));
+  assert.equal(countGoalDecodes(storage, () => {
+    const result = readActivities(storage);
+    assert.equal(result.ok, true);
+    assert.equal(result.rejectedRecords, 0);
+    assert.equal(result.evidence.length, 128);
+    assert.equal(result.evidence[0].block.id, 1);
+    const sessions = activitiesToFocusSessions(result.evidence);
+    for (const { goal } of entries) {
+      const result = validateStudyDay({ date: goal.date, sessions, now: clock(), goal, timeZone: entries[0].timeZone });
+      assert.equal(result.confirmedBlocks, 2);
+      assert.equal(result.confirmedSeconds, 1200);
+      assert.equal(result.validated, true);
+    }
+  }), 1);
+  assert.deepEqual(storage.reads, [key, v2Key, goalKey]);
+
+  const date = days.at(-1)!;
+  const original = goals[date];
+  for (const mutation of [{ ...original, blockMinutes: 5 }, { ...original, lockedAt: null },
+    { ...original, lockedAt: entries.at(-1)!.block.startedAt + 1 }, undefined]) {
+    const updated = { ...goals };
+    if (mutation === undefined) delete updated[date];
+    else Object.assign(updated, { [date]: mutation });
+    storage.data.set(goalKey, JSON.stringify({ version: 1, goals: updated }));
+    assert.equal(countGoalDecodes(storage, () => assert.deepEqual(readActivities(storage), {
+      ok: false, evidence: [], rejectedRecords: 0, error: "goal-mismatch",
+    })), 1);
+  }
+  assert.equal(storage.data.get(v2Key), raw);
+  assert.equal(storage.writes, 0);
+});
+
+test("append v2 valida histórico e novos blocos no mesmo retrato sob lock e relê o bruto antes de escrever", async () => {
+  const first = pendingEntry(2, "2026-11-03");
+  const second = pendingEntry(2);
+  const { storage, locks } = recoveryFixture([first, second]);
+  assert.equal((await coordinatedAppend(storage, [pendingSession(first)], locks)).ok, true);
+  storage.reads.length = 0;
+  const parse = JSON.parse;
+  const raw = storage.data.get(goalKey);
+  let decodes = 0;
+  JSON.parse = (value, reviver) => {
+    if (value === raw) decodes++;
+    return parse(value, reviver);
+  };
+  try {
+    const appended = await coordinatedAppend(storage, [pendingSession(second)], locks);
+    assert.equal(appended.ok, true);
+    assert.equal(appended.evidence.length, 2);
+  } finally { JSON.parse = parse; }
+  assert.equal(decodes, 1);
+  assert.deepEqual(storage.reads, [key, v2Key, goalKey, key, v2Key, goalKey]);
+});
+
+for (const error of ["invalid-data", "unsupported-version", "read-failed"] as const) {
+  test(`uma nova leitura de v2 detecta ${error} na meta após um retrato válido`, async () => {
+    const entry = pendingEntry(2);
+    const { storage, locks } = recoveryFixture([entry]);
+    assert.equal((await coordinatedAppend(storage, [pendingSession(entry)], locks)).ok, true);
+    assert.equal(readActivities(storage).ok, true);
+
+    const raw = storage.data.get(v2Key);
+    if (error === "invalid-data") storage.data.set(goalKey, "{");
+    if (error === "unsupported-version") storage.data.set(goalKey, '{"version":2,"goals":{}}');
+    const adapter: ActivityStorage = {
+      getItem(readKey) {
+        if (readKey === goalKey && error === "read-failed") throw new Error("meta indisponível");
+        return storage.getItem(readKey);
+      },
+      setItem() { assert.fail("histórico indisponível não permite escrita"); },
+    };
+    assert.deepEqual(readActivities(adapter), { ok: false, evidence: [], rejectedRecords: 0, error });
+    assert.equal((await coordinatedAppend(adapter, [pendingSession(entry)], locks)).error, error);
+    assert.equal(storage.data.get(v2Key), raw);
+  });
+}
+
+test("recuperação relê a meta original depois da prova oficial e preserva a fila se ela mudou", async () => {
+  const entry = pendingEntry(2);
+  const previous = pendingEntry(2, "2026-11-03");
+  const { storage, recover } = recoveryFixture([entry, previous]);
+  const pendingBefore = storage.data.get(queueKey);
+  let goalReads = 0;
+  const adapter: ActivityStorage = {
+    getItem(readKey) {
+      const raw = storage.getItem(readKey);
+      if (readKey !== goalKey || ++goalReads !== 4) return raw;
+      const envelope = JSON.parse(raw!);
+      envelope.goals[entry.goal.date].lockedAt--;
+      return JSON.stringify(envelope);
+    },
+    setItem(writeKey, value) { storage.setItem(writeKey, value); },
+  };
+
+  assert.deepEqual(await recover(entry, adapter), { ok: false, stage: "goal", error: "goal-mismatch" });
+  assert.equal(goalReads, 4);
+  assert.equal(storage.data.get(queueKey), pendingBefore);
+  assert.equal(readActivities(storage).evidence.length, 1);
+  assert.deepEqual(await recover(entry), alreadyPersisted);
+  assert.equal(readActivities(storage).evidence.length, 1);
+});

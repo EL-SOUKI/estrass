@@ -3,7 +3,7 @@ import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, defaultDailyGoal, isBlockM
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { CONFIRMATION_MS } from "./focus-session.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
-import { readDailyGoal } from "./daily-goal-reader.ts";
+import { createDailyGoalLookup } from "./daily-goal-reader.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { insertPendingConfirmation, readPendingConfirmations, removePendingConfirmation } from "./pending-confirmations-store.ts";
 import type { PendingConfirmation, PendingConfirmationsReadResult, PendingConfirmationMutationResult } from "./pending-confirmations-store";
@@ -14,6 +14,7 @@ export const ACTIVITY_STORAGE_KEY = "juh:atividades:v1";
 export const ACTIVITY_STORAGE_V2_KEY = "juh:atividades:v2";
 
 type Version = 1 | 2;
+type DailyGoalLookup = ReturnType<typeof createDailyGoalLookup>;
 const verifiedV2 = new WeakSet<ActivityEvidence>();
 
 export interface ActivityStorage {
@@ -60,7 +61,9 @@ function validId(value: unknown): value is string {
     && !/[\s\p{Cc}]/u.test(value);
 }
 
-function parseEvidence(value: unknown, version: Version): ActivityEvidence | null {
+type Formatters = Map<string, Intl.DateTimeFormat>;
+
+function parseEvidence(value: unknown, version: Version, formatters: Formatters): ActivityEvidence | null {
   if (!object(value) || typeof value.timeZone !== "string" || !object(value.block)) return null;
   const { id, date, completedAt, deadline, confirmedAt, blockMinutes, startedAt, ...fields } = value.block;
   if (version === 2 && (!isBlockMinutes(blockMinutes) || !validId(value.sessionId)
@@ -73,9 +76,13 @@ function parseEvidence(value: unknown, version: Version): ActivityEvidence | nul
     || !timestamp(completedAt) || !timestamp(deadline) || !timestamp(confirmedAt)
     || deadline !== completedAt + CONFIRMATION_MS || confirmedAt < completedAt || confirmedAt > deadline) return null;
   try {
-    const formatter = new Intl.DateTimeFormat("en-CA", {
-      timeZone: value.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    });
+    let formatter = formatters.get(value.timeZone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("en-CA", {
+        timeZone: value.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+      });
+      formatters.set(value.timeZone, formatter);
+    }
     if (version === 2 && (!timestamp(startedAt) || startedAt > completedAt || formatter.format(startedAt) !== date)) return null;
     if (formatter.format(completedAt) !== date || formatter.format(confirmedAt) !== date) return null;
   } catch { return null; }
@@ -84,43 +91,57 @@ function parseEvidence(value: unknown, version: Version): ActivityEvidence | nul
       : {}) } };
 }
 
-// O ID numérico é local e não diferencia cópias da mesma identidade global.
-function identity(record: ActivityEvidence): string {
-  return record.sessionId === undefined
-    ? JSON.stringify(["legacy", record.block.completedAt])
-    : JSON.stringify(["modern", record.block.blockId]);
+// Os tipos separam o instante legado do ID global moderno.
+function identity(record: ActivityEvidence): string | number {
+  return record.sessionId === undefined ? record.block.completedAt : record.block.blockId!;
 }
 
 function unique(records: readonly ActivityEvidence[]): ActivityEvidence[] {
-  return [...new Map([...records].reverse().map(record => [identity(record), record])).values()]
-    .sort((a, b) => a.block.completedAt - b.block.completedAt);
-}
-
-function fingerprint({ sessionId, timeZone, block }: ActivityEvidence): string {
-  return JSON.stringify([sessionId, timeZone, block.date,
-    block.completedAt, block.deadline, block.confirmedAt, block.blockMinutes ?? DEFAULT_BLOCK_MINUTES]);
-}
-
-function conflicting(records: readonly ActivityEvidence[]): boolean {
-  const blocks = new Map<string, string>();
-  const slots = new Map<string, string>();
-  const starts = new Map<string, number>();
-  for (const { sessionId, timeZone, block } of records) {
-    if (sessionId === undefined) continue;
-    const blockId = block.blockId!;
-    const content = fingerprint({ sessionId, timeZone, block });
-    const slot = JSON.stringify([sessionId, block.id]);
-    if ((blocks.has(blockId) && blocks.get(blockId) !== content)
-      || (slots.has(slot) && slots.get(slot) !== blockId)) return true;
-    if (block.blockMinutes !== undefined && block.startedAt !== undefined) {
-      const previous = starts.get(blockId);
-      if (previous !== undefined && previous !== block.startedAt) return true;
-      starts.set(blockId, block.startedAt);
-    }
-    blocks.set(blockId, content);
-    slots.set(slot, blockId);
+  const byIdentity = new Map<string | number, ActivityEvidence>();
+  // Preserva a primeira cópia como representante e a ordem dos empates do histórico.
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    byIdentity.set(identity(record), record);
   }
-  return false;
+  return [...byIdentity.values()].sort((a, b) => a.block.completedAt - b.block.completedAt);
+}
+
+function sameContent(a: ActivityEvidence, b: ActivityEvidence): boolean {
+  return a.sessionId === b.sessionId && a.timeZone === b.timeZone && a.block.date === b.block.date
+    && a.block.completedAt === b.block.completedAt && a.block.deadline === b.block.deadline
+    && a.block.confirmedAt === b.block.confirmedAt
+    && (a.block.blockMinutes ?? DEFAULT_BLOCK_MINUTES) === (b.block.blockMinutes ?? DEFAULT_BLOCK_MINUTES);
+}
+
+function createIdentityIndex() {
+  const blocks = new Map<string, ActivityEvidence>();
+  const slots = new Map<string, Map<number, string>>();
+  return {
+    add(records: readonly ActivityEvidence[]): boolean {
+      for (const record of records) {
+        const { sessionId, block } = record;
+        if (sessionId === undefined) continue;
+        const blockId = block.blockId!;
+        const previous = blocks.get(blockId);
+        const startedAt = block.startedAt;
+        if (previous && (!sameContent(previous, record)
+          || (startedAt !== undefined && previous.block.startedAt !== undefined
+            && startedAt !== previous.block.startedAt))) return false;
+        // Uma cópia v1 não descarta o início já conhecido de uma cópia v2.
+        if (!previous || startedAt !== undefined) blocks.set(blockId, record);
+
+        let sessionSlots = slots.get(sessionId);
+        if (!sessionSlots) {
+          sessionSlots = new Map();
+          slots.set(sessionId, sessionSlots);
+        }
+        const previousBlockId = sessionSlots.get(block.id);
+        if (previousBlockId !== undefined && previousBlockId !== blockId) return false;
+        sessionSlots.set(block.id, blockId);
+      }
+      return true;
+    },
+  };
 }
 
 interface History {
@@ -133,7 +154,7 @@ function failure(error: ActivityError): ActivityResult {
   return { ok: false, evidence: [], rejectedRecords: 0, error };
 }
 
-function decode(raw: string | null, version: Version): History | ActivityError {
+function decode(raw: string | null, version: Version, formatters: Formatters): History | ActivityError {
   if (raw === null) return { envelope: { version, evidence: [] }, evidence: [], rejectedRecords: 0 };
   let data: unknown;
   try { data = JSON.parse(raw); }
@@ -144,19 +165,17 @@ function decode(raw: string | null, version: Version): History | ActivityError {
   const evidence: ActivityEvidence[] = [];
   let rejectedRecords = 0;
   for (const value of data.evidence) {
-    const record = parseEvidence(value, version);
+    const record = parseEvidence(value, version, formatters);
     if (record) evidence.push(record);
     else rejectedRecords++;
   }
   return { envelope: data, evidence, rejectedRecords };
 }
 
-function checkGoals(storage: Pick<ActivityStorage, "getItem">, evidence: readonly ActivityEvidence[]): ActivityError | undefined {
-  const goals = new Map<string, ReturnType<typeof readDailyGoal>>();
+function checkGoals(lookup: DailyGoalLookup, evidence: readonly ActivityEvidence[]): ActivityError | undefined {
   for (const { block } of evidence) {
     if (block.blockMinutes === undefined) continue;
-    const result = goals.get(block.date) ?? readDailyGoal(storage, block.date);
-    goals.set(block.date, result);
+    const result = lookup(block.date);
     if (!result.ok) return result.error === "invalid-date" ? "invalid-records" : result.error;
     if (!result.goal.locked || result.goal.date !== block.date || result.goal.blockMinutes !== block.blockMinutes
       || block.startedAt === undefined || result.goal.lockedAt > block.startedAt) return "goal-mismatch";
@@ -170,25 +189,29 @@ function readSnapshot(storage: Pick<ActivityStorage, "getItem">) {
   };
 }
 
-function inspectSnapshot(storage: Pick<ActivityStorage, "getItem">, snapshot: ReturnType<typeof readSnapshot>) {
-  const v1 = decode(snapshot[1], 1);
-  const v2 = decode(snapshot[2], 2);
+function inspectSnapshot(lookup: DailyGoalLookup, snapshot: ReturnType<typeof readSnapshot>) {
+  const formatters: Formatters = new Map();
+  const v1 = decode(snapshot[1], 1, formatters);
   if (typeof v1 === "string") return { result: failure(v1) };
+  const v2 = decode(snapshot[2], 2, formatters);
   if (typeof v2 === "string") return { result: failure(v2) };
   const stored = [...v1.evidence, ...v2.evidence];
   const rejectedRecords = v1.rejectedRecords + v2.rejectedRecords;
-  if (conflicting(stored)) return { result: { ...failure("invalid-records"),
+  const identities = createIdentityIndex();
+  if (!identities.add(stored)) return { result: { ...failure("invalid-records"),
     rejectedRecords: stored.length + rejectedRecords } };
-  const goalError = checkGoals(storage, v2.evidence);
+  const goalError = checkGoals(lookup, v2.evidence);
   if (goalError) return { result: failure(goalError) };
   v2.evidence.forEach(markVerified);
   const result: ActivityResult = { ok: rejectedRecords === 0, evidence: unique(stored), rejectedRecords,
     ...(rejectedRecords > 0 ? { error: "invalid-records" as const } : {}) };
-  return { result, stored, histories: { 1: v1, 2: v2 } };
+  return { result, identities, formatters, histories: { 1: v1, 2: v2 } };
 }
 
-function inspect(storage: Pick<ActivityStorage, "getItem">) {
-  try { return inspectSnapshot(storage, readSnapshot(storage)); }
+// As chaves são lidas em sequência. Cada consulta de metas pertence a uma
+// inspeção ou seção crítica e não constitui uma transação entre chaves.
+function inspect(storage: Pick<ActivityStorage, "getItem">, lookup = createDailyGoalLookup(storage)) {
+  try { return inspectSnapshot(lookup, readSnapshot(storage)); }
   catch { return { result: failure("read-failed") }; }
 }
 
@@ -244,13 +267,13 @@ function trackReads(storage: ActivityStorage) {
       return raw;
     },
   };
-  return { observed, reader };
+  return { observed, reader, lookup: createDailyGoalLookup(reader) };
 }
 
 function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly FocusSession[]): ActivityResult {
-  const { observed, reader } = trackReads(storage);
-  const { result: current, stored, histories } = inspect(reader);
-  if (!current.ok || !stored || !histories) return current;
+  const reads = trackReads(storage);
+  const { result: current, identities, formatters, histories } = inspect(reads.reader, reads.lookup);
+  if (!current.ok || !identities || !formatters || !histories) return current;
   const invalid = { ...current, ok: false, error: "invalid-input" as const };
   const additions: ActivityEvidence[] = [];
   if (!Array.isArray(sessions)) return invalid;
@@ -263,7 +286,7 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
       if (block && block.confirmedAt === null) continue;
       const version = block?.blockMinutes === undefined && block?.startedAt === undefined ? 1 : 2;
       const record = parseEvidence({ timeZone: session.timeZone,
-        ...("sessionId" in session ? { sessionId: session.sessionId } : {}), block }, version);
+        ...("sessionId" in session ? { sessionId: session.sessionId } : {}), block }, version, formatters);
       if (!record || ids.has(record.block.id) || (session.blockMinutes !== undefined
         && session.blockMinutes !== record.block.blockMinutes)
         || (version === 2 && record.block.date === session.date && session.studyStartedAt !== undefined
@@ -272,15 +295,15 @@ function appendActivitiesLocked(storage: ActivityStorage, sessions: readonly Foc
       additions.push(record);
     }
   }
-  if (conflicting([...stored, ...additions])) return invalid;
-  return writeActivitiesLocked(storage, current, histories, { reader, observed }, additions);
+  if (!identities.add(additions)) return invalid;
+  return writeActivitiesLocked(storage, current, histories, reads, additions);
 }
 
 function writeActivitiesLocked(
   storage: ActivityStorage, current: ActivityResult, histories: Record<Version, History>,
-  { reader, observed }: ReturnType<typeof trackReads>, additions: readonly ActivityEvidence[],
+  { lookup, observed }: ReturnType<typeof trackReads>, additions: readonly ActivityEvidence[],
 ): ActivityResult {
-  const goalError = checkGoals(reader, additions);
+  const goalError = checkGoals(lookup, additions);
   if (goalError) return { ...current, ok: false, error: goalError };
 
   try {
@@ -313,15 +336,15 @@ export type PendingConfirmationRecoveryResult =
       Extract<PendingConfirmationsReadResult, { ok: false }>["error"] | "invalid-input" | "not-found" }
   | { readonly ok: false; readonly stage: "history"; readonly error: ActivityError | "unconfirmed-write" }
   | { readonly ok: false; readonly stage: "goal"; readonly error:
-      Extract<ReturnType<typeof readDailyGoal>, { ok: false }>["error"] | "goal-mismatch" }
+      Extract<ReturnType<DailyGoalLookup>, { ok: false }>["error"] | "goal-mismatch" }
   | { readonly ok: false; readonly stage: "cleanup"; readonly error:
       Extract<PendingConfirmationMutationResult, { ok: false }>["error"] | "unconfirmed-cleanup" };
 
 type GoalFailure = Extract<PendingConfirmationRecoveryResult, { stage: "goal" }>;
 
-function checkOriginalGoal(storage: Pick<ActivityStorage, "getItem">, pending: PendingConfirmation): GoalFailure | undefined {
+function checkOriginalGoal(lookup: DailyGoalLookup, pending: PendingConfirmation): GoalFailure | undefined {
   const { goal } = pending;
-  const result = readDailyGoal(storage, goal.date);
+  const result = lookup(goal.date);
   if (!result.ok) return { ...result, stage: "goal" };
   if (!result.goal.locked || result.goal.blockMinutes !== goal.blockMinutes || result.goal.lockedAt !== goal.lockedAt) {
     return { ok: false, stage: "goal", error: "goal-mismatch" };
@@ -330,12 +353,12 @@ function checkOriginalGoal(storage: Pick<ActivityStorage, "getItem">, pending: P
 
 function pendingEvidence(pending: PendingConfirmation): ActivityEvidence | null {
   const { evidenceVersion, sessionId, timeZone, block } = pending;
-  return parseEvidence({ sessionId, timeZone, block }, evidenceVersion);
+  return parseEvidence({ sessionId, timeZone, block }, evidenceVersion, new Map());
 }
 
 function matchesEvidence(record: ActivityEvidence, expected: ActivityEvidence): boolean {
   return record.block.blockId === expected.block.blockId
-    && fingerprint(record) === fingerprint(expected)
+    && sameContent(record, expected)
     && record.block.startedAt === expected.block.startedAt
     && record.block.blockMinutes === expected.block.blockMinutes;
 }
@@ -431,19 +454,19 @@ function recoverPendingConfirmationLocked(
 
   const expected = pendingEvidence(pending);
   if (!expected) return { ok: false, stage: "history", error: "invalid-input" };
-  const { observed, reader } = trackReads(storage);
-  const { result: current, histories } = inspect(reader);
+  const reads = trackReads(storage);
+  const { result: current, histories } = inspect(reads.reader, reads.lookup);
   if (!current.ok || !histories) return { ok: false, stage: "history", error: current.error ?? "invalid-data" };
 
   const existing = locateEvidence(histories, expected, pending.evidenceVersion);
   if (existing === "conflict") return { ok: false, stage: "history", error: "conflict" };
-  const goalFailure = checkOriginalGoal(reader, pending);
+  const goalFailure = checkOriginalGoal(reads.lookup, pending);
   if (goalFailure) return goalFailure;
 
   if (existing === "absent") {
     if (supplied?.mode === "verify") return { ok: false, stage: "history", error: "unconfirmed-write" };
     if (!queued && supplied?.mode !== "fallback") return { ok: false, stage: "queue", error: "not-found" };
-    const write = writeActivitiesLocked(storage, current, histories, { reader, observed }, [expected]);
+    const write = writeActivitiesLocked(storage, current, histories, reads, [expected]);
     if (!write.ok && write.error !== "write-failed") {
       return { ok: false, stage: "history", error: write.error ?? "write-failed" };
     }
@@ -456,7 +479,7 @@ function recoverPendingConfirmationLocked(
     if (match !== "match") {
       return { ok: false, stage: "history", error: match === "conflict" ? "conflict" : write.error ?? "unconfirmed-write" };
     }
-    const goalFailure = checkOriginalGoal(storage, pending);
+    const goalFailure = checkOriginalGoal(createDailyGoalLookup(storage), pending);
     if (goalFailure) return goalFailure;
   }
 
@@ -479,14 +502,15 @@ function markVerified(record: ActivityEvidence): void {
 
 /** Projeções de evidências para validateStudyDay; v2 exige a instância verificada pelo armazenamento. */
 export function activitiesToFocusSessions(evidence: readonly ActivityEvidence[]): FocusSession[] {
+  const formatters: Formatters = new Map();
   return evidence.map(record => {
     const version = record.block?.blockMinutes === undefined && record.block?.startedAt === undefined ? 1 : 2;
     if (version === 2 && !verifiedV2.has(record)) throw new RangeError("Evidência v2 não verificada");
-    const parsed = parseEvidence(record, version);
+    const parsed = version === 2 ? record : parseEvidence(record, version, formatters);
     if (!parsed) throw new RangeError("Evidência inválida");
     const { timeZone, block } = parsed;
     return { ...(parsed.sessionId === undefined ? {} : { sessionId: parsed.sessionId }),
       status: "ended", timeZone, date: block.date, lastObservedAt: block.confirmedAt,
-      activeMs: (block.blockMinutes ?? DEFAULT_BLOCK_MINUTES) * 60_000, partialMs: 0, blocks: [block] };
+      activeMs: (block.blockMinutes ?? DEFAULT_BLOCK_MINUTES) * 60_000, partialMs: 0, blocks: [{ ...block }] };
   });
 }
