@@ -1,6 +1,6 @@
 import { ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, type ActivityStorage } from "../estudos/activity-store";
 import { DAILY_GOAL_STORAGE_KEY } from "../estudos/daily-goal-reader";
-import { readCalendarActivities } from "./calendar-day";
+import { readCalendarActivities, studyDate } from "./calendar-day";
 import { parseRecords, STORAGE_KEY } from "./records";
 import { readRestPlans, REST_STORAGE_KEY } from "./rest-store";
 
@@ -28,10 +28,35 @@ export function connectCalendarSource(storage: ActivityStorage, publish: (data: 
   onClock(callback: () => void): () => void;
 }) {
   let active = true;
-  const refresh = () => { if (active) publish(readCalendar(storage, environment.clock())); };
-  const stopChanges = environment.onChange(refresh);
-  const stopClock = environment.onClock(refresh);
-  refresh();
+  let lastRead: number;
+  let lastObserved: number;
+  let lastDate: string;
+  let nextConfirmation: number;
+  function refresh(now: number) {
+    if (!active) return;
+    const data = readCalendar(storage, now);
+    lastRead = lastObserved = now;
+    lastDate = studyDate(now);
+    nextConfirmation = Infinity;
+    for (const { block } of data.activities.evidence) {
+      if (block.confirmedAt > now) nextConfirmation = Math.min(nextConfirmation, block.confirmedAt);
+    }
+    publish(data);
+  }
+  const stopChanges = environment.onChange(() => {
+    if (active) refresh(environment.clock());
+  });
+  const stopClock = environment.onClock(() => {
+    if (!active) return;
+    const now = environment.clock();
+    // A sondagem cobre gravações tardias na própria aba, que não emitem storage.
+    if (now < lastObserved || now >= nextConfirmation || now - lastRead >= 15_000 || studyDate(now) !== lastDate) {
+      refresh(now);
+    } else {
+      lastObserved = now;
+    }
+  });
+  refresh(environment.clock());
   return () => {
     if (!active) return;
     active = false;

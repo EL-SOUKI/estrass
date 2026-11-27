@@ -8,18 +8,20 @@ import type { FocusSession } from "../estudos/focus-session";
 const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({ resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-  if (/\/(calendar-day|rest-store|calendar-source|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
+  if (/\/(calendar-day|rest-store|calendar-source|calendar-projection|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
 const dayPath = "./calendar-day.ts";
 const restPath = "./rest-store.ts";
 const sourcePath = "./calendar-source.ts";
+const projectionPath = "./calendar-projection.ts";
 const activityPath = "../estudos/activity-store.ts";
 const motorPath = "../estudos/focus-session.ts";
 const streakPath = "../streak/calculate-streak.ts";
 const { classifyCalendarDay, studyDate }: typeof import("./calendar-day") = await import(dayPath);
 const { changeRestPlan, readRestPlans, REST_STORAGE_KEY }: typeof import("./rest-store") = await import(restPath);
 const { readCalendar, connectCalendarSource, isCalendarStorageChange }: typeof import("./calendar-source") = await import(sourcePath);
+const { createCalendarProjection }: typeof import("./calendar-projection") = await import(projectionPath);
 const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
 const { createFocusSession, transitionFocusSession }: typeof import("../estudos/focus-session") = await import(motorPath);
 const { calculateStreak }: typeof import("../streak/calculate-streak") = await import(streakPath);
@@ -544,4 +546,92 @@ test("descanso distingue data futura sem atividade de data aparentemente futura 
   assert.equal(storage.getItem(REST_STORAGE_KEY), null);
   assert.ok((await changeRestPlan(storage, second, "plan", () => NOW, locks)).ok);
   assert.deepEqual(readRestPlans(storage, NOW).dates, [second]);
+});
+
+test("projeção mensal reutiliza o índice e preserva crédito, disponibilidade e resumo com leitura parcial", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  await lockGoal(storage, locks, "2026-11-04", 10);
+  assert.ok((await appendActivities(storage, [session(undefined, 10), session("2026-11-04T13:00:00Z", 10)], locks)).ok);
+  assert.ok((await appendActivities(storage, [session("2026-11-02T12:00:00Z"), session("2026-10-31T12:00:00Z")], locks)).ok);
+  assert.ok((await changeRestPlan(storage, "2026-11-05", "plan", () => NOW, locks)).ok);
+  const raw = JSON.parse(storage.getItem(ACTIVITY_STORAGE_KEY)!);
+  raw.evidence.push(raw.evidence[0], { invalid: true });
+  storage.data.set(ACTIVITY_STORAGE_KEY, JSON.stringify(raw));
+  const data = readCalendar(storage, NOW);
+  assert.equal(data.activities.ok, false);
+  const commitments = ["2026-11-01"];
+  let evidenceReads = 0;
+  const projection = createCalendarProjection({ ...data, activities: {
+    ...data.activities, get evidence() { evidenceReads++; return data.activities.evidence; },
+  } }, commitments);
+  const indexedReads = evidenceReads;
+  assert.equal(indexedReads, 1);
+  for (const month of ["2026-11-01", "2026-10-01"]) {
+    const { days, summary } = projection.projectMonth(month);
+    const expected = days.map(({ date }) => classifyCalendarDay({
+      date, now: NOW, activities: data.activities, restAvailable: data.rest.ok,
+      plannedRestDates: data.rest.dates, legacy: data.legacy.records[date], committedStudyDates: commitments,
+    }));
+    assert.deepEqual(days, expected);
+    assert.deepEqual(summary, {
+      estudou: expected.filter(day => day.status === "estudou").length,
+      descanso: expected.filter(day => day.status === "descanso").length,
+      andamento: expected.filter(day => day.status === "andamento").length,
+    });
+    assert.strictEqual(days[3], days[Number(days[3].date.slice(-2)) - 1]);
+  }
+  assert.equal(evidenceReads, indexedReads);
+});
+
+test("a fonte invalida na confirmação, regressão entre ticks, releitura, falha e clear", async () => {
+  const storage = new Storage();
+  const date = "2026-11-04";
+  const first = session();
+  const second = session("2026-11-04T13:00:00Z");
+  const confirmedAt = second.blocks[0].confirmedAt!;
+  let now = confirmedAt - 2_000;
+  assert.ok((await appendActivities(storage, [first, second], new Locks())).ok);
+  let onChange!: () => void; let onClock!: () => void;
+  let publications = 0;
+  let current!: ReturnType<typeof createCalendarProjection>;
+  const stop = connectCalendarSource(storage, data => {
+    publications++;
+    current = createCalendarProjection(data);
+  }, {
+    clock: () => now,
+    onChange(callback) { onChange = callback; return () => {}; },
+    onClock(callback) { onClock = callback; return () => {}; },
+  });
+  const initial = current;
+  const selected = () => current.projectMonth(date.slice(0, 7) + "-01").days[3];
+  assert.equal(selected().confirmedBlocks, 1);
+  now += 1_000; onClock();
+  assert.strictEqual(current, initial);
+  now = confirmedAt; onClock();
+  assert.equal(selected().status, "estudou");
+  now += 2_000; onClock();
+  now -= 1_000; onClock();
+  assert.equal(publications, 3);
+  now = confirmedAt - 1; onClock();
+  assert.equal(selected().confirmedBlocks, 1);
+  storage.failRead = ACTIVITY_STORAGE_KEY;
+  onChange(); // retorno à visibilidade
+  assert.equal(selected().status, "indisponivel");
+  storage.failRead = undefined;
+  now += 15_000; onClock();
+  assert.equal(selected().status, "estudou");
+  storage.data.clear();
+  if (isCalendarStorageChange(null)) onChange();
+  assert.equal(selected().status, "andamento");
+  assert.equal(initial.projectMonth("2026-11-01").days[3].confirmedBlocks, 1);
+  assert.ok((await appendActivities(storage, [first, second], new Locks())).ok);
+  now += 14_999; onClock();
+  assert.equal(selected().status, "andamento");
+  now += 1; onClock();
+  assert.equal(selected().status, "estudou");
+  stop();
+  const last = current;
+  now += 15_000; onClock(); onChange();
+  assert.strictEqual(current, last);
 });

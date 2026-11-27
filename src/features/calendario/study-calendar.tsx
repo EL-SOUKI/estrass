@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ActivityStorage } from "../estudos/activity-store";
 import { categories } from "./records";
-import { classifyCalendarDay, dayCategories, studyDate } from "./calendar-day";
-import { connectCalendarSource, isCalendarStorageChange, readCalendar, type CalendarData } from "./calendar-source";
+import { dayCategories, studyDate } from "./calendar-day";
+import { connectCalendarSource, isCalendarStorageChange, type CalendarData } from "./calendar-source";
+import { createCalendarProjection } from "./calendar-projection";
 import { changeRestPlan } from "./rest-store";
 
 const weekdays = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"];
@@ -31,6 +32,7 @@ export function StudyCalendar() {
   const inFlight = useRef(false);
   const alive = useRef(false);
   const generation = useRef(0);
+  const refresh = useRef<(() => void) | null>(null);
   useEffect(() => {
     alive.current = true;
     ++generation.current;
@@ -41,6 +43,7 @@ export function StudyCalendar() {
     }, {
       clock: Date.now,
       onChange(callback) {
+        refresh.current = callback;
         const listener = (event: StorageEvent) => {
           if (isCalendarStorageChange(event.key)) callback();
         };
@@ -49,6 +52,7 @@ export function StudyCalendar() {
         window.addEventListener("pageshow", callback);
         document.addEventListener("visibilitychange", callback);
         return () => {
+          refresh.current = null;
           window.removeEventListener("storage", listener);
           window.removeEventListener("focus", callback);
           window.removeEventListener("pageshow", callback);
@@ -56,34 +60,24 @@ export function StudyCalendar() {
         };
       },
       onClock(callback) {
-        let lastRead = Date.now();
-        let previousDate = studyDate(lastRead);
-        const timer = window.setInterval(() => {
-          const now = Date.now();
-          const nextDate = studyDate(now);
-          // storage não é emitido na própria aba: cobre também uma gravação
-          // tardia iniciada na rota de estudos antes de navegar ao calendário.
-          if (nextDate !== previousDate || now - lastRead >= 15_000 || now < lastRead) {
-            previousDate = nextDate; lastRead = now; callback();
-          }
-        }, 1000);
+        const timer = window.setInterval(callback, 1000);
         return () => window.clearInterval(timer);
       },
     });
     return () => { alive.current = false; disconnect(); };
   }, []);
 
-  if (!state) return <p className="panel p-6" role="status">Carregando seu calendário…</p>;
-  const { month, selected, data } = state;
-  const monthDate = civilDate(month);
-  const today = studyDate(data.now);
-  const day = (date: string) => classifyCalendarDay({ date, now: data.now, activities: data.activities,
-    plannedRestDates: data.rest.dates, restAvailable: data.rest.ok, legacy: data.legacy.records[date] });
-  const selectedDay = day(selected);
-  const daysInMonth = new Date(Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth() + 1, 0)).getUTCDate();
-  const firstWeekday = monthDate.getUTCDay();
+  const data = state?.data;
+  const month = state?.month;
+  const projection = useMemo(() => data && createCalendarProjection(data), [data]);
+  const projectedMonth = useMemo(() => month && projection?.projectMonth(month), [month, projection]);
+  if (!data || !month || !state || !projection || !projectedMonth) return <p className="panel p-6" role="status">Carregando seu calendário…</p>;
+  const { selected } = state;
+  const { today } = projection;
+  const { monthDate, firstWeekday, days: monthDays, summary } = projectedMonth;
+  const selectedDay = monthDays[Number(selected.slice(-2)) - 1];
+  const daysInMonth = monthDays.length;
   const cellCount = Math.ceil((firstWeekday + daysInMonth) / 7) * 7;
-  const monthDays = Array.from({ length: daysInMonth }, (_, i) => day(`${month.slice(0, 7)}-${String(i + 1).padStart(2, "0")}`));
   const legacyLabel = categories.find(item => item.value === selectedDay.legacy)?.label;
 
   function changeMonth(offset: number) {
@@ -99,8 +93,7 @@ export function StudyCalendar() {
     try {
       const result = await changeRestPlan(storage, selected, action);
       if (!alive.current || generation.current !== token) return;
-      const next = readCalendar(storage, Date.now());
-      setState(previous => previous ? { ...previous, data: next } : previous);
+      refresh.current?.();
       setNotice(result.ok ? action === "plan" ? "Descanso planejado e salvo neste navegador." : "Planejamento de descanso cancelado."
         : errorMessages[result.error!] ?? `Não foi possível alterar o planejamento (${result.error}). O histórico foi preservado.`);
     } finally {
@@ -165,7 +158,7 @@ export function StudyCalendar() {
       </div>
       <section className="mt-6" aria-labelledby="monthly-summary-title">
         <h2 id="monthly-summary-title" className="mb-4 text-base font-semibold">Resumo de {monthFormat.format(monthDate)}</h2>
-        <div className="grid gap-4 sm:grid-cols-3">{dayCategories.filter(item => ["estudou", "descanso", "andamento"].includes(item.value)).map(item => <article className="summary-card" key={item.value}><h3 className="text-sm font-medium">{item.symbol} {item.label}</h3><p className="mt-3 text-3xl font-semibold">{monthDays.filter(day => day.status === item.value).length} <span className="text-sm font-normal text-stone-600">dias</span></p></article>)}</div>
+        <div className="grid gap-4 sm:grid-cols-3">{dayCategories.filter(item => item.value === "estudou" || item.value === "descanso" || item.value === "andamento").map(item => <article className="summary-card" key={item.value}><h3 className="text-sm font-medium">{item.symbol} {item.label}</h3><p className="mt-3 text-3xl font-semibold">{summary[item.value]} <span className="text-sm font-normal text-stone-600">dias</span></p></article>)}</div>
         <p className="mt-4 text-xs leading-6 text-stone-600">Procrastinação depende de compromissos explícitos de estudo, ainda não disponíveis. Dias vazios não recebem essa classificação. Vários descansos podem ser planejados, mas apenas um por semana ISO pode preservar a sequência, sem aumentá-la. O dashboard e o motor de streak não foram alterados.</p>
       </section>
     </div>
