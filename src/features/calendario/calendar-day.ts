@@ -1,6 +1,6 @@
-import { activitiesToFocusSessions, readActivities, resolveGoalForActivities, type ActivityStorage, type ActivityResult, type ActivityEvidence } from "../estudos/activity-store";
-import { DAILY_GOAL_STORAGE_KEY, toDailyGoal, readGoalHistory } from "../estudos/daily-goal-reader";
-import { validateStudyDay } from "../estudos/validate-study-day";
+import { activitiesToFocusSessions, isStudyHistoryComplete, resolveGoalForActivities, type ActivityEvidence, type StudyHistory, type StudyHistoryAvailability } from "../estudos/activity-store";
+import { toDailyGoal } from "../estudos/daily-goal-reader";
+import { projectStudyDay, type StudyDayResult } from "../estudos/validate-study-day";
 import type { StudyStatus } from "./records";
 
 export const CALENDAR_TIME_ZONE = "America/Sao_Paulo";
@@ -14,36 +14,19 @@ export function validCivilDate(date: string): boolean {
   const value = Date.parse(`${date}T00:00:00Z`);
   return Number.isFinite(value) && new Date(value).toISOString().slice(0, 10) === date;
 }
-export type CalendarActivities = ActivityResult & { goals?: Extract<ReturnType<typeof readGoalHistory>, { ok: true }>["history"]["goals"] };
+export { readStudyHistory as readCalendarActivities } from "../estudos/activity-store";
 
-export function readCalendarActivities(storage: ActivityStorage): CalendarActivities {
-  // A leitura das evidências precede a captura da meta. A classificação
-  // reutiliza a mesma versão da meta que verificou os registros v2.
-  let raw: string | null | undefined;
-  const snapshot: ActivityStorage = {
-    getItem(key) {
-      if (key !== DAILY_GOAL_STORAGE_KEY) return storage.getItem(key);
-      if (raw === undefined) raw = storage.getItem(key);
-      return raw;
-    },
-    setItem: (key, value) => storage.setItem(key, value),
-  };
-  const activities = readActivities(snapshot);
-  const goals = readGoalHistory(snapshot);
-  if (!goals.ok) return { ok: false, error: goals.error === "invalid-date" ? "invalid-data" : goals.error,
-    evidence: [], rejectedRecords: 0 };
-  return { ...activities, goals: goals.history.goals };
-}
-
-export function validateCalendarStudy(date: string, now: number, activities: CalendarActivities) {
+export function validateCalendarStudy(date: string, now: number, activities: StudyHistory) {
   const record = activities.goals?.[date];
-  return validateStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE,
-    sessions: activitiesToFocusSessions(activities.evidence), goal: record && resolveGoalForActivities(toDailyGoal(date, record), activities.evidence) });
+  const evidence = activities.availability === "unavailable" ? [] : activities.evidence;
+  return projectStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE,
+    sessions: activitiesToFocusSessions(evidence), goal: record && resolveGoalForActivities(toDailyGoal(date, record), evidence),
+  }, activities.availability);
 }
 
-export function indexCalendarStudy(now: number, activities: CalendarActivities) {
+export function indexCalendarStudy(now: number, activities: StudyHistory) {
   const byDate = new Map<string, { evidence: ActivityEvidence[]; sessions: ReturnType<typeof activitiesToFocusSessions> }>();
-  const evidenceRecords = activities.evidence;
+  const evidenceRecords = activities.availability === "unavailable" ? [] : activities.evidence;
   const sessions = activitiesToFocusSessions(evidenceRecords);
   for (const [index, evidence] of evidenceRecords.entries()) {
     const date = evidence.block.date;
@@ -58,8 +41,8 @@ export function indexCalendarStudy(now: number, activities: CalendarActivities) 
   return (date: string) => {
     const day = byDate.get(date);
     const record = activities.goals?.[date];
-    return validateStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE, sessions: day?.sessions ?? [],
-      goal: record && resolveGoalForActivities(toDailyGoal(date, record), day?.evidence ?? []) });
+    return projectStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE, sessions: day?.sessions ?? [],
+      goal: record && resolveGoalForActivities(toDailyGoal(date, record), day?.evidence ?? []) }, activities.availability);
   };
 }
 
@@ -69,6 +52,7 @@ export const dayCategories = [
   { value: "andamento", label: "Em andamento", symbol: "◷", color: "bg-stone-100 text-stone-700" },
   { value: "sem-registro", label: "Sem registro", symbol: "—", color: "bg-white text-stone-600" },
   { value: "procrastinou", label: "Procrastinou", symbol: "!", color: "status-procrastinou" },
+  { value: "parcial", label: "Histórico parcial", symbol: "?", color: "bg-stone-100 text-stone-600" },
   { value: "indisponivel", label: "Dados indisponíveis", symbol: "?", color: "bg-stone-100 text-stone-600" },
 ] as const;
 
@@ -77,28 +61,31 @@ export const dayCategories = [
  * Descansos legados não entram em plannedRestDates nem concedem sequência.
  * O motor de streak permanece responsável pela cota de um descanso/semana ISO. */
 type CalendarDayInput = {
-  date: string; now: number; activities: CalendarActivities; plannedRestDates?: readonly string[];
+  date: string; now: number; activities: StudyHistory; plannedRestDates?: readonly string[];
   restAvailable?: boolean; committedStudyDates?: readonly string[]; legacy?: StudyStatus;
 };
 
 export function classifyCalendarDay({ date, now, activities, plannedRestDates = [], restAvailable = true,
   committedStudyDates = [], legacy }: CalendarDayInput) {
   return classifyCalendarResult(validateCalendarStudy(date, now, activities), {
-    today: studyDate(now), activitiesAvailable: activities.ok, restAvailable,
+    today: studyDate(now), historyAvailability: activities.availability, restAvailable,
     plannedRest: plannedRestDates.includes(date), committed: committedStudyDates.includes(date), legacy,
   });
 }
 
-export function classifyCalendarResult(result: ReturnType<typeof validateCalendarStudy>, {
-  today, activitiesAvailable, restAvailable, plannedRest, committed, legacy,
+export function classifyCalendarResult(result: StudyDayResult, {
+  today, historyAvailability, restAvailable, plannedRest, committed, legacy,
 }: {
-  today: string; activitiesAvailable: boolean; restAvailable: boolean; plannedRest: boolean;
+  today: string; historyAvailability: StudyHistoryAvailability; restAvailable: boolean; plannedRest: boolean;
   committed: boolean; legacy?: StudyStatus;
 }) {
   const { date } = result;
   const rest = restAvailable && plannedRest;
-  const status = result.validated ? "estudou"
-    : !activitiesAvailable || !restAvailable ? "indisponivel"
+  const activitiesAvailable = isStudyHistoryComplete(historyAvailability);
+  const status = historyAvailability === "partial" ? "parcial"
+    : !activitiesAvailable ? "indisponivel"
+    : result.validated ? "estudou"
+    : !restAvailable ? "indisponivel"
     : rest ? "descanso"
     : date < today && committed ? "procrastinou"
     : date === today ? "andamento" : "sem-registro";
@@ -109,9 +96,10 @@ export function classifyCalendarResult(result: ReturnType<typeof validateCalenda
     "sem-registro": result.confirmedBlocks ? "Há estudo parcial registrado, mas a meta não foi atingida. Sem compromisso de estudo conhecido, não há classificação de procrastinação."
       : "Não há estudo validado, descanso planejado ou compromisso de estudo conhecido para esta data.",
     procrastinou: "A data terminou, havia compromisso explícito de estudo, a meta não foi atingida e não havia descanso planejado válido.",
-    indisponivel: "Não foi possível verificar todo o histórico. Nenhuma ausência de dados será tratada como procrastinação.",
+    parcial: "O histórico está incompleto. Os blocos reconhecidos são exibidos sem validar a meta.",
+    indisponivel: "Não foi possível consultar todos os dados do dia.",
   }[status];
-  return { ...result, status, category: dayCategories.find(item => item.value === status)!,
+  return { ...result, status, historyAvailability, category: dayCategories.find(item => item.value === status)!,
     explanation, plannedRest: rest, legacy, canPlan: activitiesAvailable && restAvailable && date >= today && !result.validated && !rest,
     canCancel: restAvailable && date >= today && rest };
 }

@@ -3,7 +3,7 @@ import { DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, defaultDailyGoal, isBlockM
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { CONFIRMATION_MS } from "./focus-session.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
-import { createDailyGoalLookup } from "./daily-goal-reader.ts";
+import { createDailyGoalLookup, createDailyGoalSnapshot, type DailyGoalRecords } from "./daily-goal-reader.ts";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { insertPendingConfirmation, readPendingConfirmations, removePendingConfirmation } from "./pending-confirmations-store.ts";
 import type { PendingConfirmation, PendingConfirmationsReadResult, PendingConfirmationMutationResult } from "./pending-confirmations-store";
@@ -218,6 +218,28 @@ function inspect(storage: Pick<ActivityStorage, "getItem">, lookup = createDaily
 /** As evidências v2 são verificadas contra o armazenamento oficial de metas. */
 export function readActivities(storage: ActivityStorage): ActivityResult {
   return inspect(storage).result;
+}
+
+export type StudyHistoryAvailability = "valid" | "empty" | "partial" | "unavailable";
+export type StudyHistory = ActivityResult & {
+  readonly availability: StudyHistoryAvailability;
+  readonly goals?: DailyGoalRecords;
+};
+
+export function isStudyHistoryComplete(availability: StudyHistoryAvailability) {
+  return availability === "valid" || availability === "empty";
+}
+
+/** Snapshot de apresentação. Evidências parciais podem ser exibidas com ressalva. */
+export function readStudyHistory(storage: ActivityStorage): StudyHistory {
+  const goals = createDailyGoalSnapshot(storage);
+  const result = inspect(storage, goals.lookup).result;
+  const official = goals.read();
+  if (!official.ok) return { ...result, ok: false, availability: "unavailable",
+    error: official.error === "invalid-date" ? "invalid-data" : official.error };
+  const availability = result.ok ? (result.evidence.length ? "valid" : "empty")
+    : result.evidence.length ? "partial" : "unavailable";
+  return { ...result, availability, goals: official.history.goals };
 }
 
 /** Nome compartilhado por todos os escritores de atividades da mesma origem. */

@@ -77,13 +77,14 @@ class Storage implements ActivityStorage {
   clear() { this.records.clear(); }
   readonly reads = new Map<string, number>();
   failRead = false;
+  failReadKey?: string;
   fail = false;
   activityWrites = 0;
   beforeWrite?: (key: string, value: string) => "ignore" | void;
   afterWrite?: (key: string) => void;
   getItem(key: string) {
     this.reads.set(key, (this.reads.get(key) ?? 0) + 1);
-    if (this.failRead) throw new Error("leitura indisponível");
+    if (this.failRead || this.failReadKey === key) throw new Error("leitura indisponível");
     return this.records.get(key) ?? null;
   }
   setItem(key: string, value: string) {
@@ -2316,4 +2317,142 @@ test("save com falha após descarte ainda aguarda a proteção já solicitada pa
   assert.equal(settledEarly, false);
   assert.deepEqual(queued(s.storage).map(entry => entry.block.id), [1, 2]);
   assert.equal(s.storage.activityWrites, 0);
+});
+
+function projectedCalendarDay(s: ReturnType<typeof setup>) {
+  return classifyCalendarDay({ date: TEST_DATE, now: s.clock(), activities: readCalendarActivities(s.storage) });
+}
+
+test("histórico vazio é distinto de leitura parcial e as duas telas mostram só o subconjunto deduplicado", async () => {
+  const s = setup();
+  s.model.refresh();
+  const empty = s.model.getSnapshot().historyAvailability;
+  const emptyDay = projectedCalendarDay(s);
+  await saveConfirmedBlocks(s, 2);
+  const valid = s.model.getSnapshot().historyAvailability;
+  const raw = JSON.parse(s.storage.data!);
+  raw.evidence.push(raw.evidence[0], null);
+  const partial = JSON.stringify(raw);
+  s.storage.data = partial;
+  s.model.refresh();
+
+  const view = s.model.getSnapshot();
+  const day = projectedCalendarDay(s);
+  assert.equal(day.status, "parcial");
+  assert.equal(view.daily?.validated, false);
+  assert.equal(day.validated, false);
+  assert.equal(view.daily?.confirmedBlocks, 2);
+  assert.equal(day.confirmedBlocks, view.daily.confirmedBlocks);
+  assert.equal(day.confirmedSeconds, view.daily.confirmedSeconds);
+  assert.equal(day.historyAvailability, "partial");
+  assert.equal(view.historyAvailability, "partial");
+  assert.equal(valid, "valid");
+  assert.equal(empty, "empty");
+  assert.equal(emptyDay.historyAvailability, "empty");
+  assert.equal(emptyDay.status, "andamento");
+  assert.equal(view.selection.goal, null);
+  assert.equal(day.canPlan, false);
+  assert.equal((await changeRestPlan(s.storage, TEST_DATE, "plan", s.clock, s.locks)).error,
+    "activities-unavailable");
+  s.storage.reads.clear();
+  for (let i = 0; i < 60; i++) { s.advance(1_000); s.model.tick(); }
+  assert.equal(s.storage.reads.size, 0);
+  assert.equal(s.model.getSnapshot().daily, view.daily);
+  assert.equal(s.storage.data, partial);
+  await s.model.dispose();
+});
+
+test("corrupção estrutural e falhas de leitura ficam indisponíveis nas duas telas e preservam os dados", async () => {
+  const s = setup();
+  await saveConfirmedBlocks(s, 2);
+  const history = s.storage.data;
+  for (const { raw, readKey } of [
+    { raw: "{" },
+    { raw: '{"version":1,"evidence":[null]}' },
+    { raw: history, readKey: ACTIVITY_STORAGE_V2_KEY },
+    { raw: history, readKey: DAILY_GOAL_STORAGE_KEY },
+  ]) {
+    s.storage.data = raw;
+    s.storage.failReadKey = readKey;
+    s.model.refresh();
+    const view = s.model.getSnapshot();
+    const day = projectedCalendarDay(s);
+    assert.equal(view.historyAvailability, "unavailable");
+    assert.equal(day.historyAvailability, "unavailable");
+    assert.equal(view.daily, null);
+    assert.equal(day.confirmedBlocks, 0);
+    assert.equal(day.status, "indisponivel");
+    assert.equal(s.storage.data, raw);
+  }
+  s.storage.failReadKey = undefined;
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().daily?.validated, true);
+  assert.equal(projectedCalendarDay(s).status, "estudou");
+  assert.equal(s.storage.activityWrites, 2);
+  await s.model.dispose();
+});
+
+test("meta v2 incompatível bloqueia as duas projeções e a releitura íntegra usa um único snapshot de metas", async () => {
+  const s = setup();
+  await s.model.start(10);
+  s.block(10);
+  s.model.act({ type: "confirm", blockId: 1 });
+  await s.model.save();
+  const original = s.storage.getItem(DAILY_GOAL_STORAGE_KEY);
+  assert.ok(original);
+  const incompatible = JSON.parse(original);
+  incompatible.goals[TEST_DATE].blockMinutes = 25;
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, JSON.stringify(incompatible));
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().historyAvailability, "unavailable");
+  assert.equal(s.model.getSnapshot().daily, null);
+  assert.equal(projectedCalendarDay(s).historyAvailability, "unavailable");
+  assert.equal(projectedCalendarDay(s).confirmedBlocks, 0);
+  assert.equal(s.storage.activityWrites, 1);
+
+  s.storage.setItem(DAILY_GOAL_STORAGE_KEY, original);
+  s.storage.reads.clear();
+  s.model.refresh();
+  assert.equal(s.storage.reads.get(DAILY_GOAL_STORAGE_KEY), 1);
+  const view = s.model.getSnapshot();
+  s.storage.reads.clear();
+  const day = projectedCalendarDay(s);
+  assert.equal(s.storage.reads.get(DAILY_GOAL_STORAGE_KEY), 1);
+  assert.equal(view.historyAvailability, "valid");
+  assert.equal(day.historyAvailability, "valid");
+  assert.equal(view.daily?.confirmedSeconds, 600);
+  assert.equal(day.confirmedSeconds, 600);
+  await s.model.dispose();
+});
+
+test("leitura parcial preserva a fila e retry volta a validar nas duas telas após restaurar o histórico", async () => {
+  const s = setup();
+  await saveConfirmedBlocks(s, 2);
+  const original = s.storage.data;
+  const raw = JSON.parse(original!);
+  raw.evidence.push(null);
+  const partial = JSON.stringify(raw);
+  s.storage.data = partial;
+  await s.model.act({ type: "resume" });
+  s.block();
+  s.model.act({ type: "confirm", blockId: 3 });
+  await s.model.save();
+  await retryFocusConfirmations(s.model);
+  assert.equal(s.model.getSnapshot().confirmations.at(-1)?.state, "protected");
+  assert.equal(queued(s.storage).length, 1);
+  assert.equal(s.storage.data, partial);
+  assert.equal(s.storage.activityWrites, 2);
+  assert.equal(projectedCalendarDay(s).validated, false);
+
+  s.storage.data = original;
+  await retryFocusConfirmations(s.model);
+  await retryFocusConfirmations(s.model);
+  const view = s.model.getSnapshot();
+  assert.equal(view.daily?.validated, true);
+  assert.equal(view.daily.confirmedBlocks, 3);
+  assert.equal(projectedCalendarDay(s).confirmedBlocks, 3);
+  assert.equal(projectedCalendarDay(s).status, "estudou");
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.storage.activityWrites, 3);
+  await s.model.dispose();
 });

@@ -1,11 +1,12 @@
 import { createFocusSession, transitionFocusSession, type Clock, type FocusAction, type FocusSession } from "./focus-session";
 import { createFocusControl, type FocusControl } from "./focus-lock";
-import { activitiesToFocusSessions, enqueuePendingConfirmation, hasOfficialConfirmation, readActivities, recoverPendingConfirmation, resolveGoalForActivities, type ActivityLockCoordinator, type ActivityResult, type ActivityStorage, type PendingConfirmationRecoveryResult } from "./activity-store";
+import { activitiesToFocusSessions, enqueuePendingConfirmation, hasOfficialConfirmation, isStudyHistoryComplete, readActivities, readStudyHistory, recoverPendingConfirmation, resolveGoalForActivities, type ActivityLockCoordinator, type ActivityResult, type ActivityStorage, type PendingConfirmationRecoveryResult, type StudyHistoryAvailability } from "./activity-store";
 import { DAILY_GOAL_TIME_ZONE, dailyGoalDateAt, DEFAULT_BLOCK_MINUTES, type BlockMinutes } from "./daily-goal";
 import { readPendingConfirmations, type PendingConfirmation } from "./pending-confirmations-store";
 import { lockDailyGoal, readDailyGoal, selectDailyGoal } from "./daily-goal-store";
+import { projectDailyGoalRecord } from "./daily-goal-reader";
 import { projectGoalSelection, type DailyGoalSelection } from "./daily-goal-selection";
-import { validateStudyDay, type StudyDayResult } from "./validate-study-day";
+import { projectStudyDay, type StudyDayResult } from "./validate-study-day";
 
 export const STUDY_TIME_ZONE = DAILY_GOAL_TIME_ZONE;
 type RecoveryFailure = Extract<PendingConfirmationRecoveryResult, { ok: false }>;
@@ -25,6 +26,7 @@ export interface FocusView {
   readonly confirmations: readonly ConfirmationStatus[];
   readonly queueIssue: QueueIssue | null;
   readonly historyUnavailable: boolean;
+  readonly historyAvailability: StudyHistoryAvailability;
   readonly selection: DailyGoalSelection;
   readonly daily: StudyDayResult | null;
   readonly storageError: string;
@@ -85,7 +87,8 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   let lastCreditedAt = -Infinity;
   let nextCreditAt = Infinity;
   let view: FocusView = { session: null, now: clock(), acquiring: false, ending: false,
-    saving: false, pending: 0, confirmations: [], queueIssue: null, historyUnavailable: false,
+    saving: false, pending: 0, confirmations: [], queueIssue: null,
+    historyUnavailable: true, historyAvailability: "unavailable",
     daily: null, selection: { goal: null, error: "" }, storageError: "", controlError: "", releaseFailed: false };
 
   function confirmationStatuses(): ConfirmationStatus[] {
@@ -149,7 +152,6 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     lastCreditedAt = -Infinity;
     nextCreditAt = Infinity;
     let daily: StudyDayResult | null = null;
-    let error: string | undefined;
     const queue = readPendingConfirmations(storage);
     queueIssue = queue.ok ? null : queue.error;
     queued.clear();
@@ -166,7 +168,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         terminal.delete(id);
       }
     }
-    const result = readActivities(storage);
+    const result = readStudyHistory(storage);
     for (const [id, entry] of observed) {
       if (result.ok) {
         if (hasOfficialConfirmation(result, entry)) proved.add(id);
@@ -191,26 +193,27 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     let selection: DailyGoalSelection = {
       goal: null, error: "Não foi possível identificar a data de hoje. Confira o relógio do dispositivo.",
     };
-    if (date === null) error = "invalid-clock";
-    else {
-      const goal = readDailyGoal(storage, date);
+    const availability = date === null ? "unavailable" : result.availability;
+    const error = date === null ? "invalid-clock" : result.error;
+    if (date !== null) {
+      const goal = result.goals && projectDailyGoalRecord(date, result.goals[date]);
       selection = projectGoalSelection(goal, result);
-      if (!goal.ok) error = goal.error;
-      else if (!result.ok) error = result.error;
-      else {
+      if (goal && availability !== "unavailable") {
         const today = result.evidence.filter(({ block }) => block.date === date);
         const sessions = activitiesToFocusSessions(today);
-        const effective = selection.goal ?? goal.goal;
-        projectDaily = instant => validateStudyDay({ date, now: instant, timeZone: STUDY_TIME_ZONE,
-          sessions, goal: effective });
+        const effective = selection.goal ?? resolveGoalForActivities(goal.goal, today);
+        projectDaily = instant => projectStudyDay({ date, now: instant, timeZone: STUDY_TIME_ZONE,
+          sessions, goal: effective }, availability);
         // Um ajuste do relógio pode retirar ou restabelecer crédito no mesmo dia.
         confirmationTimes = today.map(({ block }) => block.confirmedAt);
         daily = projectAt(now);
       }
     }
-    update({ now, session, selection, daily, historyUnavailable: error !== undefined, storageError: error
-      ? `Não foi possível carregar o histórico (${error}). O progresso diário está indisponível; nenhum dado foi apagado.`
-      : persistenceError });
+    const historyUnavailable = !isStudyHistoryComplete(availability);
+    const storageError = availability === "partial" ? "Histórico parcial. Apenas os blocos reconhecidos são exibidos."
+      : error ? `Não foi possível carregar o histórico (${error}). O progresso diário está indisponível; nenhum dado foi apagado.`
+      : persistenceError;
+    update({ now, session, selection, daily, historyAvailability: availability, historyUnavailable, storageError });
   }
   function projectAt(now: number) {
     lastCreditedAt = -Infinity;
@@ -578,6 +581,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     projectDaily = undefined;
     confirmationTimes = [];
     update({ session: null, acquiring: false, ending: false, daily: null,
+      historyUnavailable: true, historyAvailability: "unavailable",
       selection: { goal: null, error: "" } });
     const result = await control.dispose();
     if (!result.ok) update({ controlError: controlMessages[result.error], releaseFailed: true });

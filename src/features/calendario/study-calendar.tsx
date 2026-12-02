@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ActivityStorage } from "../estudos/activity-store";
+import { isStudyHistoryComplete, type ActivityStorage } from "../estudos/activity-store";
 import { categories } from "./records";
 import { dayCategories, studyDate } from "./calendar-day";
 import { connectCalendarSource, isCalendarStorageChange, type CalendarData } from "./calendar-source";
@@ -79,6 +79,8 @@ export function StudyCalendar() {
   const daysInMonth = monthDays.length;
   const cellCount = Math.ceil((firstWeekday + daysInMonth) / 7) * 7;
   const legacyLabel = categories.find(item => item.value === selectedDay.legacy)?.label;
+  const { availability } = data.activities;
+  const historyComplete = isStudyHistoryComplete(availability);
 
   function changeMonth(offset: number) {
     const date = new Date(Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth() + offset, 1, 12));
@@ -105,8 +107,9 @@ export function StudyCalendar() {
   return (
     <div>
       <p className="mb-5 text-sm leading-6 text-stone-600">Estudos classificados pelas evidências salvas do cronômetro. Datas seguem America/Sao_Paulo. Você pode apenas planejar descansos; não há sincronização entre dispositivos.</p>
-      {(!data.activities.ok || !data.rest.ok || data.legacyError) && <div role="alert" className="mb-5 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-950">
-        {!data.activities.ok && <p>Histórico de estudos indisponível ou parcialmente inválido ({data.activities.error}). Somente evidências válidas podem contar; nada foi apagado.</p>}
+      {(!historyComplete || !data.rest.ok || data.legacyError) && <div role="alert" className="mb-5 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-950">
+        {availability === "partial" && <p>Histórico parcial. Os blocos reconhecidos são exibidos sem validar a meta.</p>}
+        {availability === "unavailable" && <p>Progresso indisponível. Não foi possível consultar o histórico de estudos ou a meta diária.</p>}
         {!data.rest.ok && <p>Planejamento de descanso indisponível ({data.rest.error}). Novas alterações estão bloqueadas.</p>}
         {data.legacyError && <p>{data.legacyError}</p>}
       </div>}
@@ -134,7 +137,7 @@ export function StudyCalendar() {
               </button>;
             })}
           </div>
-          <ul className="calendar-legend" aria-label="Legenda das classificações">{dayCategories.filter(item => item.value !== "procrastinou" && item.value !== "indisponivel").map(item => <li key={item.value} className={item.color}><span aria-hidden="true">{item.symbol}</span> {item.label}</li>)}</ul>
+          <ul className="calendar-legend" aria-label="Legenda das classificações">{dayCategories.filter(item => item.value !== "procrastinou" && item.value !== "indisponivel" && item.value !== "parcial").map(item => <li key={item.value} className={item.color}><span aria-hidden="true">{item.symbol}</span> {item.label}</li>)}</ul>
           <p className="px-4 pb-5 text-xs leading-5 text-stone-600">Círculo escuro: hoje. Contorno: dia selecionado. ✓: estudo validado por evidências.</p>
         </section>
         <section className="panel self-start p-6" aria-labelledby="selected-day-title">
@@ -142,10 +145,14 @@ export function StudyCalendar() {
           <h2 id="selected-day-title" className="text-lg font-semibold capitalize">{fullDate.format(civilDate(selected))}</h2>
           <p className="mt-3 text-sm text-stone-600">Classificação: <strong>{selectedDay.category.symbol} {selectedDay.category.label}</strong></p>
           <p className="mt-3 text-sm leading-6 text-stone-600">{selectedDay.explanation}</p>
-          <p className="mt-4 text-sm">Blocos válidos confirmados e salvos: <strong>{selectedDay.confirmedBlocks}</strong></p>
-          <p className="mt-2 text-sm">Tempo confirmado: <strong>{selectedDay.confirmedSeconds / 60} minutos</strong></p>
-          <progress className="mt-4 h-2 w-full accent-emerald-800" max={2} value={Math.min(selectedDay.confirmedBlocks, 2)} aria-label="Progresso da meta de dois blocos" />
-          <p className="mt-2 text-xs text-stone-600">Meta: {Math.min(selectedDay.confirmedBlocks, 2)} de 2 blocos. Evidências não podem ser editadas pelo calendário.</p>
+          {availability !== "unavailable" && <>
+            <p className="mt-4 text-sm">{historyComplete ? "Blocos válidos confirmados e salvos" : "Blocos reconhecidos"}: <strong>{selectedDay.confirmedBlocks}</strong></p>
+            <p className="mt-2 text-sm">{historyComplete ? "Tempo confirmado" : "Tempo reconhecido"}: <strong>{selectedDay.confirmedSeconds / 60} minutos</strong></p>
+          </>}
+          {historyComplete && <>
+            <progress className="mt-4 h-2 w-full accent-emerald-800" max={2} value={Math.min(selectedDay.confirmedBlocks, 2)} aria-label="Progresso da meta de dois blocos" />
+            <p className="mt-2 text-xs text-stone-600">Meta: {Math.min(selectedDay.confirmedBlocks, 2)} de 2 blocos. Evidências não podem ser editadas pelo calendário.</p>
+          </>}
           <p className="mt-4 text-sm leading-6 text-stone-600">{selectedDay.plannedRest ? "Há descanso planejado para esta data. Se houver estudo validado, o estudo prevalece." : "Não há descanso planejado nesta versão para esta data."}</p>
           <div className="mt-5 grid gap-3" role="group" aria-label="Planejamento de descanso">
             {selectedDay.plannedRest ? <button type="button" className="calendar-control" disabled={saving || !selectedDay.canCancel} onClick={() => void save("cancel")}>Cancelar descanso</button>
@@ -158,7 +165,8 @@ export function StudyCalendar() {
       </div>
       <section className="mt-6" aria-labelledby="monthly-summary-title">
         <h2 id="monthly-summary-title" className="mb-4 text-base font-semibold">Resumo de {monthFormat.format(monthDate)}</h2>
-        <div className="grid gap-4 sm:grid-cols-3">{dayCategories.filter(item => item.value === "estudou" || item.value === "descanso" || item.value === "andamento").map(item => <article className="summary-card" key={item.value}><h3 className="text-sm font-medium">{item.symbol} {item.label}</h3><p className="mt-3 text-3xl font-semibold">{summary[item.value]} <span className="text-sm font-normal text-stone-600">dias</span></p></article>)}</div>
+        {historyComplete ? <div className="grid gap-4 sm:grid-cols-3">{dayCategories.filter(item => item.value === "estudou" || item.value === "descanso" || item.value === "andamento").map(item => <article className="summary-card" key={item.value}><h3 className="text-sm font-medium">{item.symbol} {item.label}</h3><p className="mt-3 text-3xl font-semibold">{summary[item.value]} <span className="text-sm font-normal text-stone-600">dias</span></p></article>)}</div>
+          : <p className="text-sm text-stone-600">Resumo indisponível até que o histórico possa ser verificado por completo.</p>}
         <p className="mt-4 text-xs leading-6 text-stone-600">Procrastinação depende de compromissos explícitos de estudo, ainda não disponíveis. Dias vazios não recebem essa classificação. Vários descansos podem ser planejados, mas apenas um por semana ISO pode preservar a sequência, sem aumentá-la. O dashboard e o motor de streak não foram alterados.</p>
       </section>
     </div>

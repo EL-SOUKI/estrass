@@ -1,6 +1,7 @@
-import { readActivities, resolveGoalForActivities, type ActivityResult, type ActivityStorage } from "./activity-store";
+import { readStudyHistory, resolveGoalForActivities, type ActivityResult, type ActivityStorage } from "./activity-store";
 import { dailyGoalDateAt, type BlockMinutes, type DailyGoal } from "./daily-goal";
-import { readDailyGoal, selectDailyGoal, type DailyGoalReadResult, type DailyGoalWriteOptions } from "./daily-goal-store";
+import { selectDailyGoal, type DailyGoalReadResult, type DailyGoalWriteOptions } from "./daily-goal-store";
+import { projectDailyGoalRecord } from "./daily-goal-reader";
 
 export type DailyGoalSelection =
   | { goal: DailyGoal; source: "default" | "stored" | "history" }
@@ -13,13 +14,14 @@ export function readGoalSelection(storage: ActivityStorage, now: number): DailyG
   } catch {
     return { goal: null, error: "Não foi possível identificar a data de hoje. Confira o relógio do dispositivo." };
   }
-  const official = readDailyGoal(storage, date);
-  return projectGoalSelection(official, official.ok ? readActivities(storage) : undefined);
+  const history = readStudyHistory(storage);
+  const official = history.goals && projectDailyGoalRecord(date, history.goals[date]);
+  return projectGoalSelection(official, history);
 }
 
-export function projectGoalSelection(official: DailyGoalReadResult, history?: ActivityResult): DailyGoalSelection {
-  if (!official.ok) return { goal: null, error: "Não foi possível consultar a meta diária. Tente reler os registros." };
-  if (!history?.ok) return { goal: null, error: "Não foi possível consultar os blocos salvos. Tente reler os registros." };
+export function projectGoalSelection(official: DailyGoalReadResult | undefined, history: ActivityResult): DailyGoalSelection {
+  if (!official?.ok) return { goal: null, error: "Não foi possível consultar a meta diária. Tente reler os registros." };
+  if (!history.ok) return { goal: null, error: "Não foi possível consultar os blocos salvos. Tente reler os registros." };
   const goal = resolveGoalForActivities(official.goal, history.evidence);
   return { goal, source: goal === official.goal ? official.source : "history" };
 }

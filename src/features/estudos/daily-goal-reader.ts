@@ -8,10 +8,11 @@ export type DailyGoalReadResult = Failure<ReadError>
   | { readonly ok: true; readonly source: "default" | "stored"; readonly goal: DailyGoal };
 
 type StoredGoal = Record<string, unknown> & { blockMinutes: BlockMinutes; lockedAt: number | null };
+export type DailyGoalRecords = Record<string, StoredGoal>;
 
 interface GoalHistory {
   envelope: Record<string, unknown>;
-  goals: Record<string, StoredGoal>;
+  goals: DailyGoalRecords;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -54,23 +55,32 @@ export function toDailyGoal(date: string, record: StoredGoal): DailyGoal {
     : { date, blockMinutes, locked: true, lockedAt };
 }
 
-/** Cada operação cria sua própria consulta e lê o envelope na primeira data válida. */
-export function createDailyGoalLookup(storage: { getItem(key: string): string | null }) {
-  let snapshot: ReturnType<typeof readGoalHistory> | undefined;
+export function projectDailyGoalRecord(date: string, record?: StoredGoal): Extract<DailyGoalReadResult, { ok: true }> {
+  return record ? { ok: true, source: "stored", goal: toDailyGoal(date, record) }
+    : { ok: true, source: "default", goal: defaultDailyGoal(date) };
+}
+
+/** A consulta por data e o mapa de metas usam a mesma leitura da operação. */
+export function createDailyGoalSnapshot(storage: { getItem(key: string): string | null }) {
+  let history: ReturnType<typeof readGoalHistory> | undefined;
+  const read = () => history ??= readGoalHistory(storage);
   const goals = new Map<string, DailyGoalReadResult>();
-  return (date: string): DailyGoalReadResult => {
+  function lookup(date: string): DailyGoalReadResult {
     const cached = goals.get(date);
     if (cached) return cached;
     if (!isDailyGoalDate(date)) return { ok: false, error: "invalid-date" };
-    snapshot ??= readGoalHistory(storage);
+    const snapshot = read();
     if (!snapshot.ok) return snapshot;
-    const record = snapshot.history.goals[date];
-    const result: DailyGoalReadResult = record
-      ? { ok: true, source: "stored", goal: toDailyGoal(date, record) }
-      : { ok: true, source: "default", goal: defaultDailyGoal(date) };
+    const result = projectDailyGoalRecord(date, snapshot.history.goals[date]);
     goals.set(date, result);
     return result;
-  };
+  }
+  return { read, lookup };
+}
+
+/** Cada operação cria sua própria consulta e lê o envelope na primeira data válida. */
+export function createDailyGoalLookup(storage: { getItem(key: string): string | null }) {
+  return createDailyGoalSnapshot(storage).lookup;
 }
 
 /** Uma ausência confirmada retorna o padrão sem gravá-lo. Erros de leitura são explícitos. */

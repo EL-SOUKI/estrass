@@ -4,6 +4,7 @@ import { DAILY_GOAL_BLOCKS, DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES } from "
 import { DailyGoalSelector } from "./daily-goal-selector";
 import { useFocusSession } from "./use-focus-session";
 import type { ConfirmationStatus } from "./focus-controller";
+import { isStudyHistoryComplete } from "./activity-store";
 
 const statusNames = {
   idle: "Pronto para começar", active: "Em foco", paused: "Sessão pausada",
@@ -32,7 +33,8 @@ export function FocusTimer() {
   const { snapshot, savingGoal, goalError, selectGoal, start, pause, resume, confirm, end, retry, refresh } = useFocusSession();
   if (!snapshot) return <p className="panel p-6" role="status">Preparando seu espaço de foco…</p>;
   const { view, selection } = snapshot;
-  const { session, daily, pending, saving, acquiring, ending, confirmations, queueIssue } = view;
+  const { session, daily, pending, saving, acquiring, ending, confirmations, queueIssue, historyAvailability } = view;
+  const historyComplete = isStudyHistoryComplete(historyAvailability);
   const canRetry = queueIssue === "read-failed" || (queueIssue === null && confirmations.some(({ state }) =>
     state === "protected" || state === "at-risk" || state === "cleanup-pending"));
   const recoveryFailures = new Set(confirmations.flatMap(({ state, failure }) =>
@@ -88,10 +90,14 @@ export function FocusTimer() {
             <p className="mt-2 text-xs text-stone-500">{selection.goal?.date ?? "Data indisponível"} · {DAILY_GOAL_TIME_ZONE}</p>
             <DailyGoalSelector selection={selection} saving={savingGoal} error={goalError}
               disabled={savingGoal || acquiring || ending} onSelect={minutes => void selectGoal(minutes)} />
-            <p className="mt-6 text-4xl font-semibold tracking-tight">{daily?.confirmedBlocks ?? "—"}<span className="text-base font-normal text-stone-500"> / {DAILY_GOAL_BLOCKS} blocos salvos</span></p>
-            {daily && <progress className="mt-4 h-2 w-full accent-emerald-800" value={Math.min(daily.confirmedBlocks, DAILY_GOAL_BLOCKS)} max={DAILY_GOAL_BLOCKS} aria-label="Blocos salvos para a meta diária" />}
-            <p className="mt-4 text-sm text-stone-600">Tempo confirmado e salvo hoje: <strong>{daily ? time(daily.confirmedSeconds * 1000) : "indisponível"}</strong></p>
-            <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{daily?.validated ? "Meta diária atingida! Seu estudo de hoje foi validado." : "Dois blocos confirmados e salvos validam o dia. O histórico deste navegador também conta."}</p>
+            {daily && <>
+              <p className="mt-6 text-4xl font-semibold tracking-tight">{daily.confirmedBlocks}<span className="text-base font-normal text-stone-500">{historyComplete ? ` / ${DAILY_GOAL_BLOCKS} blocos salvos` : " blocos reconhecidos"}</span></p>
+              <p className="mt-4 text-sm text-stone-600">{historyComplete ? "Tempo confirmado e salvo hoje" : "Tempo reconhecido hoje"}: <strong>{time(daily.confirmedSeconds * 1000)}</strong></p>
+              {historyComplete && <>
+                <progress className="mt-4 h-2 w-full accent-emerald-800" value={Math.min(daily.confirmedBlocks, DAILY_GOAL_BLOCKS)} max={DAILY_GOAL_BLOCKS} aria-label="Blocos salvos para a meta diária" />
+                <p className="mt-3 text-sm leading-6 text-stone-600" role="status">{daily.validated ? "Meta diária atingida! Seu estudo de hoje foi validado." : "Dois blocos confirmados e salvos validam o dia. O histórico deste navegador também conta."}</p>
+              </>}
+            </>}
           </section>
           <section className="panel p-6" aria-labelledby="save-title">
             <h2 id="save-title" className="text-sm font-semibold">Seus registros</h2>
@@ -112,7 +118,11 @@ export function FocusTimer() {
           </section>
         </aside>
       </div>
-      {(view.controlError || view.historyUnavailable) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">{view.controlError && <p>{view.controlError}</p>}{view.historyUnavailable && <p>Não foi possível consultar o histórico de estudos ou a meta diária.</p>}</div>}
+      {(view.controlError || !historyComplete) && <div className="mt-6 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-5 text-sm leading-6 text-amber-950" role="alert">
+        {view.controlError && <p>{view.controlError}</p>}
+        {historyAvailability === "partial" && <p>Histórico parcial. Os blocos reconhecidos são exibidos sem validar a meta.</p>}
+        {historyAvailability === "unavailable" && <p>Progresso indisponível. Não foi possível consultar o histórico de estudos ou a meta diária.</p>}
+      </div>}
       <section className="mt-6 max-w-3xl text-xs leading-6 text-stone-600" aria-label="Como funciona">
         <p>Mantenha esta página visível durante o foco. Ao trocar de aba, o foco é pausado; lacunas longas, mudanças de data e regressões do relógio também exigem retomada. A confirmação tem prazo de 60 segundos e nunca é automática.</p>
         <p className="mt-2">Ao sair ou atualizar, você pode perder o progresso parcial e as confirmações que ainda estão só na memória. Confirmações protegidas podem ser recuperadas ao abrir Estudos. Sessões em andamento são encerradas ao sair. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>

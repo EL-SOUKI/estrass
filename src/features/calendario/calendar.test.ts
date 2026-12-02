@@ -569,6 +569,13 @@ test("projeção mensal reutiliza o índice e preserva crédito, disponibilidade
   assert.equal(indexedReads, 1);
   for (const month of ["2026-11-01", "2026-10-01"]) {
     const { days, summary } = projection.projectMonth(month);
+    assert.deepEqual(summary, { estudou: 0, descanso: 0, andamento: 0 });
+    if (month === "2026-11-01") {
+      assert.equal(days[3].status, "parcial");
+      assert.equal(days[3].confirmedBlocks, 2);
+      assert.equal(days[4].plannedRest, true);
+      assert.equal(days[4].canCancel, true);
+    }
     const expected = days.map(({ date }) => classifyCalendarDay({
       date, now: NOW, activities: data.activities, restAvailable: data.rest.ok,
       plannedRestDates: data.rest.dates, legacy: data.legacy.records[date], committedStudyDates: commitments,

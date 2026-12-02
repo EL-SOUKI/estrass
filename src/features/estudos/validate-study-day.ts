@@ -1,6 +1,7 @@
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { DAILY_GOAL_BLOCKS, DAILY_GOAL_TIME_ZONE, DEFAULT_BLOCK_MINUTES, isBlockMinutes, type BlockMinutes, type DailyGoal } from "./daily-goal.ts";
 import type { FocusBlock, FocusSession } from "./focus-session";
+import type { StudyHistoryAvailability } from "./activity-store";
 // @ts-expect-error O Node 24 executa os testes diretamente e exige a extensão.
 import { CONFIRMATION_MS } from "./focus-session.ts";
 
@@ -18,6 +19,15 @@ export interface StudyDayResult {
   confirmedBlocks: number;
   confirmedSeconds: number;
   validated: boolean;
+}
+
+export function projectStudyDay(input: StudyDayInput, availability: StudyHistoryAvailability): StudyDayResult {
+  if (availability === "unavailable") {
+    return { date: input.date, confirmedBlocks: 0, confirmedSeconds: 0, validated: false };
+  }
+  const result = validateStudyDay(input);
+  if (availability === "partial") result.validated = false;
+  return result;
 }
 
 function validDate(date: string): boolean {

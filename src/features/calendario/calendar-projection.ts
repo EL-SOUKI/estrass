@@ -15,7 +15,7 @@ export function createCalendarProjection(data: CalendarData, committedStudyDates
     const days = Array.from({ length: daysInMonth }, (_, index) => {
       const date = `${month.slice(0, 7)}-${String(index + 1).padStart(2, "0")}`;
       const day = classifyCalendarResult(validate(date), {
-        today, activitiesAvailable: data.activities.ok, restAvailable: data.rest.ok,
+        today, historyAvailability: data.activities.availability, restAvailable: data.rest.ok,
         plannedRest: rests.has(date), committed: commitments.has(date), legacy: data.legacy.records[date],
       });
       if (day.status === "estudou" || day.status === "descanso" || day.status === "andamento") summary[day.status]++;
