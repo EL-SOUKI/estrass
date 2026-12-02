@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isStudyHistoryComplete, type ActivityStorage } from "../estudos/activity-store";
 import { categories } from "./records";
 import { dayCategories, studyDate } from "./calendar-day";
-import { connectCalendarSource, isCalendarStorageChange, type CalendarData } from "./calendar-source";
+import { connectCalendarSource, createBrowserCalendarEnvironment, type CalendarData } from "./calendar-source";
 import { createCalendarProjection } from "./calendar-projection";
 import { changeRestPlan } from "./rest-store";
 
@@ -36,32 +36,20 @@ export function StudyCalendar() {
   useEffect(() => {
     alive.current = true;
     ++generation.current;
+    const environment = createBrowserCalendarEnvironment();
     const disconnect = connectCalendarSource(storage, data => {
       const today = studyDate(data.now);
       setState(previous => previous ? { ...previous, data }
         : { month: `${today.slice(0, 7)}-01`, selected: today, data });
     }, {
-      clock: Date.now,
+      ...environment,
       onChange(callback) {
         refresh.current = callback;
-        const listener = (event: StorageEvent) => {
-          if (isCalendarStorageChange(event.key)) callback();
-        };
-        window.addEventListener("storage", listener);
-        window.addEventListener("focus", callback);
-        window.addEventListener("pageshow", callback);
-        document.addEventListener("visibilitychange", callback);
+        const stopChanges = environment.onChange(callback);
         return () => {
           refresh.current = null;
-          window.removeEventListener("storage", listener);
-          window.removeEventListener("focus", callback);
-          window.removeEventListener("pageshow", callback);
-          document.removeEventListener("visibilitychange", callback);
+          stopChanges();
         };
-      },
-      onClock(callback) {
-        const timer = window.setInterval(callback, 1000);
-        return () => window.clearInterval(timer);
       },
     });
     return () => { alive.current = false; disconnect(); };

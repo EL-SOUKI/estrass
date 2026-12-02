@@ -20,13 +20,44 @@ export function readCalendar(storage: ActivityStorage, now: number) {
 }
 export type CalendarData = ReturnType<typeof readCalendar>;
 
-/** Montagem e reentrada leem o armazenamento. Eventos e relógio (inclusive virada
- * da data) compartilham a mesma releitura. Ambiente injetável para testes sem DOM. */
-export function connectCalendarSource(storage: ActivityStorage, publish: (data: CalendarData) => void, environment: {
+export interface CalendarSourceEnvironment {
   clock(): number;
   onChange(callback: () => void): () => void;
   onClock(callback: () => void): () => void;
-}) {
+}
+
+export function createBrowserCalendarEnvironment(
+  browser: Pick<Window, "addEventListener" | "removeEventListener" | "setInterval" | "clearInterval"> = window,
+  page: Pick<Document, "addEventListener" | "removeEventListener"> = document,
+): CalendarSourceEnvironment {
+  return {
+    clock: Date.now,
+    onChange(callback) {
+      const listener = (event: StorageEvent) => {
+        if (isCalendarStorageChange(event.key)) callback();
+      };
+      browser.addEventListener("storage", listener);
+      browser.addEventListener("focus", callback);
+      browser.addEventListener("pageshow", callback);
+      page.addEventListener("visibilitychange", callback);
+      return () => {
+        browser.removeEventListener("storage", listener);
+        browser.removeEventListener("focus", callback);
+        browser.removeEventListener("pageshow", callback);
+        page.removeEventListener("visibilitychange", callback);
+      };
+    },
+    onClock(callback) {
+      const timer = browser.setInterval(callback, 1000);
+      return () => browser.clearInterval(timer);
+    },
+  };
+}
+
+/** Montagem e reentrada leem o armazenamento. Eventos e relógio (inclusive virada
+ * da data) compartilham a mesma releitura. Ambiente injetável para testes sem DOM. */
+export function connectCalendarSource(storage: ActivityStorage, publish: (data: CalendarData) => void,
+  environment: CalendarSourceEnvironment) {
   let active = true;
   let lastRead: number;
   let lastObserved: number;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import type { ActivityLockCoordinator, ActivityStorage } from "../estudos/activity-store";
 import type { BlockMinutes } from "../estudos/daily-goal";
@@ -8,7 +9,7 @@ import type { FocusSession } from "../estudos/focus-session";
 const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({ resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-  if (/\/(calendar-day|rest-store|calendar-source|calendar-projection|dashboard-projection|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
+  if (/\/(calendar-day|rest-store|calendar-source|calendar-projection|dashboard-projection|dashboard-source|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
 const dayPath = "./calendar-day.ts";
@@ -16,21 +17,25 @@ const restPath = "./rest-store.ts";
 const sourcePath = "./calendar-source.ts";
 const projectionPath = "./calendar-projection.ts";
 const dashboardPath = "../dashboard/dashboard-projection.ts";
+const dashboardSourcePath = "../dashboard/dashboard-source.ts";
 const activityPath = "../estudos/activity-store.ts";
 const motorPath = "../estudos/focus-session.ts";
 const streakPath = "../streak/calculate-streak.ts";
 const { classifyCalendarDay, indexCalendarStudy, studyDate }: typeof import("./calendar-day") = await import(dayPath);
 const { changeRestPlan, readRestPlans, REST_STORAGE_KEY }: typeof import("./rest-store") = await import(restPath);
-const { readCalendar, connectCalendarSource, isCalendarStorageChange }: typeof import("./calendar-source") = await import(sourcePath);
+const { readCalendar, connectCalendarSource, isCalendarStorageChange, createBrowserCalendarEnvironment }: typeof import("./calendar-source") = await import(sourcePath);
 const { createCalendarProjection }: typeof import("./calendar-projection") = await import(projectionPath);
 const { projectDashboard }: typeof import("../dashboard/dashboard-projection") = await import(dashboardPath);
-const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
+const { connectDashboardSource }: typeof import("../dashboard/dashboard-source") = await import(dashboardSourcePath);
+const { appendActivities, readActivities, recoverPendingConfirmation, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
 const { createFocusSession, transitionFocusSession }: typeof import("../estudos/focus-session") = await import(motorPath);
 const { calculateStreak }: typeof import("../streak/calculate-streak") = await import(streakPath);
 const goalPath = "../estudos/daily-goal-store.ts";
 const minutesPath = "../estudos/daily-goal.ts";
 const { selectDailyGoal, lockDailyGoal, DAILY_GOAL_STORAGE_KEY }: typeof import("../estudos/daily-goal-store") = await import(goalPath);
 const { BLOCK_MINUTES }: typeof import("../estudos/daily-goal") = await import(minutesPath);
+const pendingPath = "../estudos/pending-confirmations-store.ts";
+const { insertPendingConfirmation }: typeof import("../estudos/pending-confirmations-store") = await import(pendingPath);
 hooks.deregister();
 
 const NOW = Date.parse("2026-11-04T15:00:00Z");
@@ -757,4 +762,248 @@ test("dashboard preserva tempo semanal quando a leitura de descansos falha", asy
   assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
     historyAvailability: "valid", weeklySeconds: 300, streak: null,
   });
+});
+
+
+type DashboardSnapshot = ReturnType<typeof projectDashboard>;
+
+function dashboardBrowser(storage: Storage, start = NOW) {
+  // O adaptador real registra os listeners nestes EventTargets. O relógio é controlado pelo teste.
+  const timers = new Set<() => void>();
+  const browser = Object.assign(new EventTarget(), {
+    setInterval: (callback: () => void, ms?: number) => {
+      assert.equal(ms, 1000);
+      assert.equal(timers.size, 0);
+      timers.add(callback);
+      return 1;
+    },
+    clearInterval: (timer: number) => {
+      assert.equal(timer, 1);
+      assert.equal(timers.size, 1);
+      timers.clear();
+    },
+  });
+  const page = new EventTarget();
+  const snapshots: DashboardSnapshot[] = [];
+  let now = start;
+  const environment = { ...createBrowserCalendarEnvironment(browser, page), clock: () => now };
+  const current = () => snapshots.at(-1) ?? null;
+  const stop = connectDashboardSource(storage, value => snapshots.push(value), environment);
+  return {
+    browser, page, snapshots, stop, current,
+    storageEvent: (key: string | null) => browser.dispatchEvent(Object.assign(new Event("storage"), { key })),
+    tick(instant: number) { now = instant; timers.forEach(callback => callback()); },
+  };
+}
+
+test("fonte do dashboard acompanha storage, clear e retorno à aba", async () => {
+  const storage = new Storage();
+  const source = dashboardBrowser(storage);
+  assert.deepEqual(source.current(), {
+    historyAvailability: "empty", weeklySeconds: 0, streak: { currentStreak: 0, longestStreak: 0 },
+  });
+
+  assert.ok((await appendActivities(storage, [session()], new Locks())).ok);
+  source.storageEvent("outra-chave");
+  assert.equal(source.current()?.weeklySeconds, 0);
+  source.storageEvent(ACTIVITY_STORAGE_KEY);
+  assert.equal(source.current()?.weeklySeconds, 300);
+
+  assert.ok((await appendActivities(storage, [session("2026-11-04T13:00:00Z")], new Locks())).ok);
+  source.page.dispatchEvent(new Event("visibilitychange"));
+  assert.deepEqual(source.current()?.streak, { currentStreak: 1, longestStreak: 1 });
+
+  storage.data.clear();
+  source.storageEvent(null);
+  assert.equal(source.current()?.historyAvailability, "empty");
+  assert.equal(source.current()?.weeklySeconds, 0);
+  source.stop();
+});
+
+test("fonte do dashboard descarta eventos e relógio, inclusive em descarte repetido", t => {
+  const storage = new Storage();
+  const getItem = t.mock.method(storage, "getItem");
+  const source = dashboardBrowser(storage);
+  assert.equal(source.snapshots.length, 1);
+  source.stop();
+  source.stop();
+  for (const event of ["storage", "focus", "pageshow"]) {
+    assert.equal(getEventListeners(source.browser, event).length, 0);
+  }
+  assert.equal(getEventListeners(source.page, "visibilitychange").length, 0);
+  getItem.mock.resetCalls();
+  source.storageEvent(null);
+  source.browser.dispatchEvent(new Event("focus"));
+  source.browser.dispatchEvent(new Event("pageshow"));
+  source.page.dispatchEvent(new Event("visibilitychange"));
+  source.tick(NOW + 15_000);
+  assert.equal(getItem.mock.callCount(), 0);
+  assert.equal(source.snapshots.length, 1);
+});
+
+test("fonte do dashboard acompanha a virada da semana em São Paulo e a regressão de data", async () => {
+  const storage = new Storage();
+  const sunday = session("2026-11-08T12:00:00Z");
+  assert.ok((await appendActivities(storage, [sunday], new Locks())).ok);
+  const midnight = Date.parse("2026-11-09T03:00:00Z");
+  const source = dashboardBrowser(storage, midnight - 1);
+  assert.equal(source.current()?.weeklySeconds, 300);
+  source.tick(midnight);
+  assert.equal(source.current()?.weeklySeconds, 0);
+  source.tick(midnight - 1);
+  assert.equal(source.current()?.weeklySeconds, 300);
+  source.stop();
+});
+
+test("fonte do dashboard acompanha confirmação elegível e regressão na mesma data", async () => {
+  const storage = new Storage();
+  const second = session("2026-11-04T13:00:00Z");
+  const confirmedAt = second.blocks[0].confirmedAt!;
+  assert.ok((await appendActivities(storage, [session(), second], new Locks())).ok);
+  const source = dashboardBrowser(storage, confirmedAt - 2_000);
+  assert.equal(source.current()?.weeklySeconds, 300);
+  source.tick(confirmedAt - 1);
+  assert.equal(source.snapshots.length, 1);
+  source.tick(confirmedAt);
+  assert.equal(source.current()?.weeklySeconds, 600);
+  assert.equal(source.current()?.streak?.currentStreak, 1);
+  source.tick(confirmedAt + 2_000);
+  source.tick(confirmedAt + 1_000);
+  assert.equal(source.snapshots.length, 2);
+  source.tick(confirmedAt - 1);
+  assert.equal(source.current()?.weeklySeconds, 300);
+  assert.equal(source.current()?.streak?.currentStreak, 0);
+  source.stop();
+});
+
+test("fonte do dashboard preserva histórico parcial e responde às falhas de leitura e à restauração", async () => {
+  const storage = new Storage();
+  assert.ok((await appendActivities(storage, [session()], new Locks())).ok);
+  const source = dashboardBrowser(storage);
+  assert.equal(source.current()?.weeklySeconds, 300);
+
+  const valid = storage.getItem(ACTIVITY_STORAGE_KEY)!;
+  const partial = JSON.parse(valid);
+  partial.evidence.push(null);
+  storage.data.set(ACTIVITY_STORAGE_KEY, JSON.stringify(partial));
+  source.storageEvent(ACTIVITY_STORAGE_KEY);
+  assert.deepEqual(source.current(), { historyAvailability: "partial", weeklySeconds: null, streak: null });
+
+  storage.failRead = DAILY_GOAL_STORAGE_KEY;
+  source.browser.dispatchEvent(new Event("focus"));
+  assert.deepEqual(source.current(), { historyAvailability: "unavailable", weeklySeconds: null, streak: null });
+
+  storage.data.set(ACTIVITY_STORAGE_KEY, valid);
+  storage.failRead = REST_STORAGE_KEY;
+  source.browser.dispatchEvent(new Event("pageshow"));
+  assert.deepEqual(source.current(), { historyAvailability: "valid", weeklySeconds: 300, streak: null });
+
+  storage.failRead = undefined;
+  source.tick(NOW + 15_000);
+  assert.deepEqual(source.current()?.streak, { currentStreak: 0, longestStreak: 0 });
+  source.stop();
+});
+
+test("fonte do dashboard usa a releitura de 15 segundos para observar a recuperação feita em Estudos", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const confirmation = session();
+  const { sessionId, timeZone } = confirmation;
+  const block = confirmation.blocks[0];
+  const startedAt = block.completedAt - 5 * 60_000;
+  const lockedAt = startedAt - 1_000;
+  const { date } = block;
+  storage.data.set(DAILY_GOAL_STORAGE_KEY, JSON.stringify({ version: 1, goals: { [date]: { blockMinutes: 5, lockedAt } } }));
+  assert.ok(insertPendingConfirmation(storage, {
+    evidenceVersion: 1, sessionId: sessionId!, timeZone,
+    block: { ...block, startedAt, blockMinutes: 5, blockId: block.blockId!, confirmedAt: block.confirmedAt! },
+    goal: { date, lockedAt, blockMinutes: 5 },
+  }).ok);
+
+  const writesBefore = [...storage.writes];
+  const source = dashboardBrowser(storage);
+  assert.equal(source.current()?.weeklySeconds, 0);
+  assert.deepEqual(storage.writes, writesBefore);
+  assert.equal(storage.getItem(ACTIVITY_STORAGE_KEY), null);
+
+  assert.deepEqual(await recoverPendingConfirmation(storage, block.blockId!, locks), { ok: true, status: "persisted" });
+  const writesAfter = [...storage.writes];
+  source.tick(NOW + 14_999);
+  assert.equal(source.current()?.weeklySeconds, 0);
+  source.tick(NOW + 15_000);
+  assert.equal(source.current()?.weeklySeconds, 300);
+  assert.deepEqual(storage.writes, writesAfter);
+  source.stop();
+});
+
+test("fonte do dashboard relê sem revalidar dias quando os dados e a elegibilidade permanecem estáveis", async t => {
+  const storage = new Storage();
+  assert.ok((await appendActivities(storage, [session(), session("2026-11-03T12:00:00Z")], new Locks())).ok);
+  const source = dashboardBrowser(storage);
+  const initial = source.current();
+  // Cada validação diária cria um formatador. A releitura oficial tem seu próprio custo.
+  const formatter = t.mock.method(Intl, "DateTimeFormat");
+  const getItem = t.mock.method(storage, "getItem");
+  readCalendar(storage, NOW);
+  const readCost = formatter.mock.callCount();
+  const storageReads = getItem.mock.callCount();
+  assert.ok(readCost > 0);
+
+  function assertOnlyRead(refresh: () => void) {
+    formatter.mock.resetCalls();
+    getItem.mock.resetCalls();
+    refresh();
+    assert.equal(getItem.mock.callCount(), storageReads);
+    assert.equal(formatter.mock.callCount(), readCost);
+    assert.equal(source.snapshots.length, 1);
+    assert.strictEqual(source.current(), initial);
+  }
+  assertOnlyRead(() => source.tick(NOW + 15_000));
+  assertOnlyRead(() => source.browser.dispatchEvent(new Event("pageshow")));
+  assertOnlyRead(() => source.storageEvent(ACTIVITY_STORAGE_KEY));
+  assertOnlyRead(() => source.tick(NOW + 14_000));
+
+  formatter.mock.resetCalls();
+  getItem.mock.resetCalls();
+  source.tick(NOW + 14_999);
+  assert.equal(getItem.mock.callCount(), 0);
+  assert.equal(formatter.mock.callCount(), 0);
+  assert.equal(source.snapshots.length, 1);
+  source.stop();
+});
+
+test("fonte do dashboard reprojeta meta e descanso oficiais quando a elegibilidade muda", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const start = Date.parse("2026-11-05T15:00:00Z");
+  const date = "2026-11-04";
+  assert.ok((await appendActivities(storage, [session(), session("2026-11-04T13:00:00Z")], locks)).ok);
+  const source = dashboardBrowser(storage, start);
+  assert.equal(source.current()?.weeklySeconds, 600);
+
+  storage.data.set(DAILY_GOAL_STORAGE_KEY, JSON.stringify({ version: 1, goals: { [date]: { blockMinutes: 10, lockedAt: NOW } } }));
+  source.storageEvent(DAILY_GOAL_STORAGE_KEY);
+  assert.equal(source.current()?.weeklySeconds, 0);
+  storage.data.delete(DAILY_GOAL_STORAGE_KEY);
+  source.storageEvent(DAILY_GOAL_STORAGE_KEY);
+  assert.equal(source.current()?.streak?.currentStreak, 1);
+
+  const restAt = start + 2_000;
+  assert.ok((await changeRestPlan(storage, "2026-11-05", "plan", () => restAt, locks)).ok);
+  source.storageEvent(REST_STORAGE_KEY);
+  assert.equal(source.snapshots.length, 3);
+  source.tick(start + 15_000);
+  assert.equal(source.snapshots.length, 4);
+  source.tick(restAt - 1);
+  assert.equal(source.snapshots.length, 5);
+
+  const friday = Date.parse("2026-11-06T03:00:00Z");
+  source.tick(friday);
+  assert.equal(source.current()?.streak?.currentStreak, 1);
+  source.tick(restAt - 1);
+  storage.data.delete(REST_STORAGE_KEY);
+  source.storageEvent(REST_STORAGE_KEY);
+  source.tick(friday);
+  assert.equal(source.current()?.streak?.currentStreak, 0);
+  source.stop();
 });
