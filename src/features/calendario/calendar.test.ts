@@ -8,20 +8,22 @@ import type { FocusSession } from "../estudos/focus-session";
 const nodeModule = "node:module";
 const { registerHooks } = await import(nodeModule);
 const hooks = registerHooks({ resolve(specifier: string, context: { parentURL?: string }, next: (specifier: string, context: unknown) => unknown) {
-  if (/\/(calendar-day|rest-store|calendar-source|calendar-projection|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
+  if (/\/(calendar-day|rest-store|calendar-source|calendar-projection|dashboard-projection|daily-goal-store)\.ts$/.test(context.parentURL ?? "") && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
 const dayPath = "./calendar-day.ts";
 const restPath = "./rest-store.ts";
 const sourcePath = "./calendar-source.ts";
 const projectionPath = "./calendar-projection.ts";
+const dashboardPath = "../dashboard/dashboard-projection.ts";
 const activityPath = "../estudos/activity-store.ts";
 const motorPath = "../estudos/focus-session.ts";
 const streakPath = "../streak/calculate-streak.ts";
-const { classifyCalendarDay, studyDate }: typeof import("./calendar-day") = await import(dayPath);
+const { classifyCalendarDay, indexCalendarStudy, studyDate }: typeof import("./calendar-day") = await import(dayPath);
 const { changeRestPlan, readRestPlans, REST_STORAGE_KEY }: typeof import("./rest-store") = await import(restPath);
 const { readCalendar, connectCalendarSource, isCalendarStorageChange }: typeof import("./calendar-source") = await import(sourcePath);
 const { createCalendarProjection }: typeof import("./calendar-projection") = await import(projectionPath);
+const { projectDashboard }: typeof import("../dashboard/dashboard-projection") = await import(dashboardPath);
 const { appendActivities, readActivities, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
 const { createFocusSession, transitionFocusSession }: typeof import("../estudos/focus-session") = await import(motorPath);
 const { calculateStreak }: typeof import("../streak/calculate-streak") = await import(streakPath);
@@ -641,4 +643,118 @@ test("a fonte invalida na confirmação, regressão entre ticks, releitura, falh
   const last = current;
   now += 15_000; onClock(); onChange();
   assert.strictEqual(current, last);
+});
+
+test("índice diário expõe uma data por grupo de evidências", async () => {
+  const storage = new Storage();
+  await appendActivities(storage, [session(), session("2026-11-04T13:00:00Z"),
+    session("2026-11-03T12:00:00Z")], new Locks());
+  const { dates, validate } = indexCalendarStudy(NOW, readCalendar(storage, NOW).activities);
+  assert.deepEqual([...dates()], ["2026-11-03", "2026-11-04"]);
+  assert.equal(validate("2026-11-04").confirmedBlocks, 2);
+});
+
+test("dashboard soma blocos v1 e v2 deduplicados, com a meta correta e uma validação por data", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const now = Date.parse("2026-11-05T15:00:00Z");
+  await lockGoal(storage, locks, "2026-11-03", 10);
+  await lockGoal(storage, locks, "2026-11-05", 20);
+  assert.ok((await appendActivities(storage, [
+    session("2026-11-02T12:00:00Z"), session("2026-11-02T13:00:00Z"),
+    session("2026-11-03T14:00:00Z"), session("2026-11-04T12:00:00Z"),
+  ], locks)).ok);
+  assert.ok((await appendActivities(storage, [
+    session("2026-11-03T12:00:00Z", 10), session("2026-11-03T13:00:00Z", 10),
+    session("2026-11-05T19:00:00Z", 20),
+  ], locks)).ok);
+  const v1 = JSON.parse(storage.getItem(ACTIVITY_STORAGE_KEY)!);
+  v1.evidence.push(v1.evidence[0]);
+  storage.data.set(ACTIVITY_STORAGE_KEY, JSON.stringify(v1));
+
+  const data = readCalendar(storage, now);
+  const dateReads: string[] = [];
+  let evidenceReads = 0;
+  const goals = new Proxy(data.activities.goals!, {
+    get(target, date: string) { dateReads.push(date); return target[date]; },
+  });
+  const activities = { ...data.activities, goals,
+    get evidence() { evidenceReads++; return data.activities.evidence; } };
+  assert.deepEqual(projectDashboard({ ...data, activities }), {
+    historyAvailability: "valid", weeklySeconds: 2100, streak: { currentStreak: 0, longestStreak: 2 },
+  });
+  assert.equal(evidenceReads, 1);
+  assert.deepEqual(dateReads.sort(), ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"]);
+
+  const rawGoals = JSON.parse(storage.getItem(DAILY_GOAL_STORAGE_KEY)!);
+  rawGoals.goals["2026-11-03"].blockMinutes = 15;
+  storage.data.set(DAILY_GOAL_STORAGE_KEY, JSON.stringify(rawGoals));
+  assert.deepEqual(projectDashboard(readCalendar(storage, now)), {
+    historyAvailability: "unavailable", weeklySeconds: null, streak: null,
+  });
+});
+
+test("dashboard muda a semana ISO na meia-noite de São Paulo e atravessa o ano civil", async () => {
+  const storage = new Storage();
+  assert.ok((await appendActivities(storage, [
+    session("2020-12-27T12:00:00Z"), session("2020-12-28T12:00:00Z"),
+    session("2021-01-03T12:00:00Z"), session("2021-01-03T13:00:00Z"),
+    session("2021-01-04T12:00:00Z"),
+  ], new Locks())).ok);
+  const midnight = Date.parse("2021-01-04T03:00:00Z");
+  assert.equal(projectDashboard(readCalendar(storage, midnight - 1)).weeklySeconds, 900);
+  const nextWeek = projectDashboard(readCalendar(storage, midnight));
+  assert.equal(nextWeek.weeklySeconds, 0);
+  assert.deepEqual(nextWeek.streak, { currentStreak: 1, longestStreak: 1 });
+  assert.equal(projectDashboard(readCalendar(storage, Date.parse("2021-01-04T15:00:00Z"))).weeklySeconds, 300);
+});
+
+test("dashboard usa descansos oficiais e um dia de estudo prevalece sobre seu descanso", async () => {
+  const storage = new Storage();
+  const locks = new Locks();
+  const beforeWeek = () => Date.parse("2026-11-01T12:00:00Z");
+  for (const date of ["2026-11-02", "2026-11-03", "2026-11-05", "2026-11-07"]) {
+    assert.ok((await changeRestPlan(storage, date, "plan", beforeWeek, locks)).ok);
+  }
+  for (const date of ["2026-11-02", "2026-11-04", "2026-11-06"]) {
+    assert.ok((await appendActivities(storage, [
+      session(`${date}T12:00:00Z`), session(`${date}T13:00:00Z`),
+    ], locks)).ok);
+  }
+  const data = readCalendar(storage, Date.parse("2026-11-06T15:00:00Z"));
+  data.legacy.records["2026-11-05"] = "estudou";
+  assert.deepEqual(projectDashboard(data), {
+    historyAvailability: "valid", weeklySeconds: 1800, streak: { currentStreak: 1, longestStreak: 2 },
+  });
+});
+
+test("dashboard exibe zero para histórico vazio e mantém histórico incompleto sem totais", async () => {
+  const storage = new Storage();
+  assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
+    historyAvailability: "empty", weeklySeconds: 0, streak: { currentStreak: 0, longestStreak: 0 },
+  });
+  assert.ok((await appendActivities(storage, [session()], new Locks())).ok);
+  const raw = JSON.parse(storage.getItem(ACTIVITY_STORAGE_KEY)!);
+  raw.evidence.push(null);
+  storage.data.set(ACTIVITY_STORAGE_KEY, JSON.stringify(raw));
+  assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
+    historyAvailability: "partial", weeklySeconds: null, streak: null,
+  });
+  storage.data.set(ACTIVITY_STORAGE_KEY, "{");
+  assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
+    historyAvailability: "unavailable", weeklySeconds: null, streak: null,
+  });
+  storage.failRead = ACTIVITY_STORAGE_KEY;
+  assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
+    historyAvailability: "unavailable", weeklySeconds: null, streak: null,
+  });
+});
+
+test("dashboard preserva tempo semanal quando a leitura de descansos falha", async () => {
+  const storage = new Storage();
+  assert.ok((await appendActivities(storage, [session()], new Locks())).ok);
+  storage.failRead = REST_STORAGE_KEY;
+  assert.deepEqual(projectDashboard(readCalendar(storage, NOW)), {
+    historyAvailability: "valid", weeklySeconds: 300, streak: null,
+  });
 });

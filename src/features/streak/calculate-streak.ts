@@ -27,6 +27,13 @@ function isoWeekMonday(day: number): number {
   return day - ((weekday + 6) % 7);
 }
 
+/** Segunda-feira da semana ISO da data civil de referência. */
+export function isoWeekStart(date: string): string {
+  const day = dayNumber(date);
+  if (day === null) throw new RangeError("date deve ser uma data válida em YYYY-MM-DD");
+  return new Date(isoWeekMonday(day) * DAY_MS).toISOString().slice(0, 10);
+}
+
 /**
  * Conta apenas estudos validados. O primeiro descanso sem estudo de cada semana
  * ISO pode preservar a sequência, inclusive atravessando dezembro/janeiro.

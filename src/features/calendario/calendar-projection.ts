@@ -3,7 +3,7 @@ import type { CalendarData } from "./calendar-source";
 
 export function createCalendarProjection(data: CalendarData, committedStudyDates: readonly string[] = []) {
   const today = studyDate(data.now);
-  const validate = indexCalendarStudy(data.now, data.activities);
+  const { validate } = indexCalendarStudy(data.now, data.activities);
   const rests = new Set(data.rest.dates);
   const commitments = new Set(committedStudyDates);
 

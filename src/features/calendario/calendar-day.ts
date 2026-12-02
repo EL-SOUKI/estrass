@@ -38,12 +38,13 @@ export function indexCalendarStudy(now: number, activities: StudyHistory) {
     day.evidence.push(evidence);
     day.sessions.push(sessions[index]);
   }
-  return (date: string) => {
+  function validate(date: string) {
     const day = byDate.get(date);
     const record = activities.goals?.[date];
     return projectStudyDay({ date, now, timeZone: CALENDAR_TIME_ZONE, sessions: day?.sessions ?? [],
       goal: record && resolveGoalForActivities(toDailyGoal(date, record), day?.evidence ?? []) }, activities.availability);
-  };
+  }
+  return { dates: () => byDate.keys(), validate };
 }
 
 export const dayCategories = [
