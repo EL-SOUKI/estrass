@@ -2,11 +2,18 @@
   "name": "juh",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.22.3"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "typegen": "next typegen",
+    "typecheck": "tsc --noEmit --incremental false",
+    "test": "node --test --test-isolation=none \"src/**/*.test.ts\"",
+    "verify": "npm run lint && npm run typegen && npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
     "next": "16.4.6",

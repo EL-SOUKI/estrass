@@ -1,36 +1,50 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Estrass
 
-## Getting Started
+Espaço de estudos jurídicos com cronômetro de foco, meta diária e calendário de evidências de estudo e descansos planejados. A página inicial apresenta um dashboard demonstrativo.
 
-First, run the development server:
+## Instalação e desenvolvimento
+
+Com o NVM carregado, instale a versão indicada pelo repositório se precisar e selecione-a no terminal atual. O projeto usa Node.js 24.22.3.
 
 ```bash
+nvm install
+nvm use
+npm ci
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Abra [localhost:3000](http://localhost:3000). A instalação usa o `package-lock.json`. O build também precisa de acesso ao Google Fonts para baixar Geist e Geist Mono.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Arquitetura e dados
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+- `src/app` contém as rotas `/`, `/estudos` e `/calendario`. O frontend usa Next.js App Router, React, TypeScript e Tailwind CSS.
+- `src/features/estudos` reúne o motor de foco, o controlador, a meta diária, o histórico oficial e a fila de recuperação de confirmações. Os blocos precisam ser confirmados dentro da janela exibida para contar.
+- `src/features/calendario` projeta as evidências e os descansos planejados no fuso `America/Sao_Paulo`. Um histórico parcial mostra os registros reconhecidos com ressalva. A meta e o resumo mensal dependem de uma leitura completa.
+- `src/features/streak` contém as regras de sequência, com testes próprios.
 
-## Learn More
+Metas, evidências, fila de recuperação e registros do calendário ficam no `localStorage`, por origem e perfil do navegador. Uma confirmação já protegida na fila pode ser recuperada ao reabrir Estudos. Limpar os dados do site remove essa persistência. Os registros dependem do armazenamento e do relógio locais. A aplicação atual funciona sem conta, banco de dados ou sincronização entre dispositivos.
 
-To learn more about Next.js, take a look at the following resources:
+Web Locks exige um navegador compatível e contexto seguro (HTTPS ou localhost). O bloqueio coordena instâncias da aplicação na mesma origem e partição de armazenamento.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Testes e integração contínua
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+npm test
+npm run verify
+```
 
-## Deploy on Vercel
+`npm test` executa a suíte nativa do Node.js. `npm run verify` roda lint, geração de tipos das rotas, TypeScript, testes e build. Para verificar tipos separadamente, execute `npm run typegen && npm run typecheck`. O GitHub Actions usa a versão de Node da `.nvmrc`, roda `npm ci` e repete as verificações a cada push e pull request.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Smoke test de produção
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Com as dependências já instaladas, use um perfil de navegador descartável e mantenha a mesma origem durante o teste.
+
+```bash
+nvm use
+npm run build && npm start -- --hostname 127.0.0.1
+```
+
+1. Abra [localhost:3000](http://localhost:3000) e visite `/`, `/estudos` e `/calendario`. Confira a navegação e o console.
+2. Em Estudos, escolha a duração antes de iniciar. Pause, retome e confirme dois blocos no prazo. Confira o crédito em Estudos e a classificação **Estudou** no Calendário.
+3. Recarregue as duas rotas e confira a persistência. Com uma sessão aberta, tente iniciar em outra aba da mesma origem. Encerre a primeira e confirme que a segunda agora pode iniciar.
+4. No Calendário, escolha uma data futura sem estudo validado, planeje um descanso e recarregue a rota. Confira que o descanso persistiu e que o cancelamento está disponível.
