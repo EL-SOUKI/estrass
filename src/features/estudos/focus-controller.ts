@@ -50,6 +50,9 @@ const controlMessages: Record<string, string> = {
   "release-failed": "Não foi possível confirmar a liberação da sessão. Atualize a página antes de iniciar novamente.",
 };
 
+// Recibos recentes para a interface: 12 blocos equivalem a uma hora na duração mínima.
+const SAVED_CONFIRMATION_LIMIT = 12;
+
 interface PendingEntry {
   readonly confirmation: PendingConfirmation;
   readonly session: FocusSession;
@@ -64,11 +67,14 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   let generation = 0;
   let sessionOrigin: { goal: PendingConfirmation["goal"]; startedAt: number } | undefined;
   let saveJob: Promise<void> | null = null;
+  let protectionOnDispose: Promise<unknown> | undefined;
   let recoveryJob: Promise<void> | null = null;
+  let recoveringId: string | undefined;
   let persistenceError = "";
   const pending = new Map<string, PendingEntry>();
   const observed = new Map<string, PendingConfirmation>();
   const proved = new Set<string>();
+  const terminal = new Set<string>();
   const failures = new Map<string, RecoveryFailure["stage"]>();
   let queueIssue: QueueIssue | null = null;
   const queued = new Map<string, PendingConfirmation>();
@@ -112,6 +118,13 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       && (Object.keys(block) as (keyof typeof block)[]).every(key => block[key] === expected.block[key]);
   }
 
+  function forgetConfirmation(id: string) {
+    terminal.delete(id);
+    observed.delete(id);
+    proved.delete(id);
+    failures.delete(id);
+  }
+
   function update(patch: Partial<FocusView>) {
     view = { ...view, ...patch, saving: saveJob !== null || recoveryJob !== null, pending: pending.size,
       confirmations: confirmationStatuses(), queueIssue };
@@ -150,6 +163,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
           proved.delete(id);
           failures.delete(id);
         }
+        terminal.delete(id);
       }
     }
     const result = readActivities(storage);
@@ -158,11 +172,21 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         if (hasOfficialConfirmation(result, entry)) proved.add(id);
         else proved.delete(id);
       }
-      if (queue.ok && !queued.has(id) && !saveJob && proved.has(id)) pending.delete(id);
-      if (queue.ok && !queued.has(id) && !pending.has(id) && !proved.has(id) && result.ok) {
-        observed.delete(id);
-        failures.delete(id);
+      if (!proved.has(id)) terminal.delete(id);
+      if (queue.ok && !queued.has(id)) {
+        if (!saveJob && proved.has(id)) pending.delete(id);
+        if (!pending.has(id) && id !== recoveringId) {
+          if (proved.has(id)) {
+            terminal.add(id);
+            failures.delete(id);
+          } else if (result.ok) forgetConfirmation(id);
+        }
       }
+    }
+    // As entradas em andamento e as limpezas sem comprovação ficam fora do limite.
+    for (const id of terminal) {
+      if (terminal.size <= SAVED_CONFIRMATION_LIMIT) break;
+      forgetConfirmation(id);
     }
     let selection: DailyGoalSelection = {
       goal: null, error: "Não foi possível identificar a data de hoje. Confira o relógio do dispositivo.",
@@ -226,6 +250,7 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   function stage(entry: PendingEntry) {
     entry.protection = "writing";
     return enqueuePendingConfirmation(storage, entry.confirmation, coordinator).then(result => {
+      if (disposed) return result;
       entry.protection = result.ok ? "protected" : "failed";
       if (!result.ok) failures.set(entry.confirmation.block.blockId, "queue");
       refresh();
@@ -234,9 +259,13 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   }
 
   function recordOutcome(id: string, result: PendingConfirmationRecoveryResult) {
+    if (disposed) return;
     if (result.ok || result.stage === "cleanup") proved.add(id);
-    if (result.ok) failures.delete(id);
-    else failures.set(id, result.stage);
+    if (result.ok) {
+      // O escritor oficial já provou a ausência na fila sob lock.
+      if (!pending.has(id)) terminal.add(id);
+      failures.delete(id);
+    } else failures.set(id, result.stage);
   }
 
   async function saveEntry(entry: PendingEntry): Promise<string> {
@@ -256,7 +285,9 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       mode = "verify";
     }
     const result = await recoverPendingConfirmation(storage, { confirmation, mode }, coordinator);
-    recordOutcome(confirmation.block.blockId, result);
+    const id = confirmation.block.blockId;
+    if (result.ok) pending.delete(id);
+    recordOutcome(id, result);
     if (result.ok) return "";
     if (result.stage === "queue" && result.error === "not-found") {
       entry.staging = undefined;
@@ -274,18 +305,24 @@ export function createFocusController({ storage, clock = Date.now, control = cre
       let entry: PendingEntry | undefined = first;
       while (entry) {
         const error = await saveEntry(entry);
-        if (!error) pending.delete(entry.confirmation.block.blockId);
-        persistenceError = error;
-        refresh();
+        if (!disposed) {
+          persistenceError = error;
+          refresh();
+        }
         if (error) {
           // As confirmações mais novas já solicitaram proteção, mesmo quando
           // o histórico da primeira exige outra tentativa.
-          await Promise.all([...pending.values()].map(candidate => candidate.staging));
+          if (disposed) await protectionOnDispose;
+          else await Promise.all([...pending.values()].map(candidate => candidate.staging));
           break;
         }
         entry = disposed ? undefined : pending.values().next().value;
       }
-    }).finally(() => { saveJob = null; update({}); });
+    }).finally(() => {
+      saveJob = null;
+      protectionOnDispose = undefined;
+      update({});
+    });
     // Publique somente depois de registrar o job: assinantes podem chamar save().
     update({});
     return saveJob;
@@ -308,8 +345,13 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         // save() continua responsável por suas próprias entradas e tentativas.
         if (pending.has(id)) continue;
         observed.set(id, confirmation);
+        terminal.delete(id);
+        recoveringId = id;
         const result = await recoverPendingConfirmation(storage, { confirmation, mode: "queued" }, coordinator);
-        recordOutcome(id, result);
+        recoveringId = undefined;
+        if (disposed) return;
+        const current = observed.get(id);
+        if (current && sameQueueEntry(current, confirmation)) recordOutcome(id, result);
         if (!result.ok) errors.push(failureMessage(result));
         refresh();
       }
@@ -322,6 +364,11 @@ export function createFocusController({ storage, clock = Date.now, control = cre
     update({});
     return recoveryJob;
   }
+  function closeSession(session: FocusSession): FocusSession {
+    sessionOrigin = undefined;
+    return { ...session, status: "ended", blocks: [], confirmationTiming: undefined };
+  }
+
   function transition(action: FocusAction, observedAt?: number, reconcile = false) {
     if (disposed || view.ending || !view.session || view.session.status === "ended") return;
     const now = observedAt ?? observedClock();
@@ -349,12 +396,12 @@ export function createFocusController({ storage, clock = Date.now, control = cre
         }
       }
       if (action.type === "tick") updateTime(now, next, reconcile);
-      else update({ session: next, now });
+      else update({ session: next.status === "ended" ? closeSession(next) : next, now });
       if (action.type === "confirm") void save();
     } catch {
       // Um relógio inválido não deve manter uma sessão aparentemente ativa.
       ++generation;
-      update({ session: { ...view.session!, status: "ended" }, acquiring: false, ending: true,
+      update({ session: closeSession(view.session!), acquiring: false, ending: true,
         controlError: "Não foi possível atualizar a sessão. Ela foi encerrada por segurança." });
       if (action.type === "tick") updateTime(now, view.session, reconcile);
       void releaseControl().finally(() => update({ ending: false }));
@@ -512,14 +559,26 @@ export function createFocusController({ storage, clock = Date.now, control = cre
   }
   async function dispose() {
     if (disposed) return;
-    // O hook remove timers/listeners antes; callbacks assíncronos não notificam
-    // consumidores desmontados. Escrita já solicitada pode terminar normalmente.
-    listeners.clear();
-    if (view.session && view.session.status !== "ended") transition({ type: "end" });
+    // Cada escrita solicitada já possui sua entrada e pode terminar após a desmontagem.
     disposed = true;
+    ++generation;
+    listeners.clear();
+    sessionOrigin = undefined;
+    if (saveJob) {
+      const writing = [...pending.values()].filter(entry => entry.protection === "writing");
+      if (writing.length) protectionOnDispose = Promise.all(writing.map(entry => entry.staging));
+    }
+    pending.clear();
+    observed.clear();
+    proved.clear();
+    terminal.clear();
+    failures.clear();
+    queued.clear();
+    queueIssue = null;
     projectDaily = undefined;
     confirmationTimes = [];
-    ++generation;
+    update({ session: null, acquiring: false, ending: false, daily: null,
+      selection: { goal: null, error: "" } });
     const result = await control.dispose();
     if (!result.ok) update({ controlError: controlMessages[result.error], releaseFailed: true });
   }

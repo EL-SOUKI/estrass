@@ -2101,6 +2101,10 @@ test("gravação tardia da instância descartada atualiza nova montagem na mesma
   let afterDetach = 0;
   old.subscribe(() => { afterDetach++; });
   detach();
+  assert.equal(old.getSnapshot().session, null);
+  assert.equal(old.getSnapshot().daily, null);
+  assert.equal(old.getSnapshot().pending, 0);
+  assert.deepEqual(old.getSnapshot().confirmations, []);
   await oldControl.dispose();
   assert.equal(s.locks.held.has(FOCUS_LOCK_NAME), false);
 
@@ -2117,6 +2121,8 @@ test("gravação tardia da instância descartada atualiza nova montagem na mesma
   release.resolve();
   await save;
   assert.equal(afterDetach, 0);
+  assert.deepEqual(old.getSnapshot().confirmations, []);
+  assert.equal(old.getSnapshot().saving, false);
   assert.equal(fresh.getSnapshot().daily?.confirmedBlocks, 1);
   await retryFocusConfirmations(fresh);
   assert.equal(fresh.getSnapshot().daily?.confirmedBlocks, 1);
@@ -2151,4 +2157,163 @@ test("snapshot de apresentação anterior à corrupção não autoriza gravaçã
   assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 1);
   assert.deepEqual(queued(s.storage), []);
   await s.model.dispose();
+});
+
+async function saveConfirmedBlocks(s: ReturnType<typeof setup>, count: number) {
+  await s.model.start();
+  for (let id = 1; id <= count; id++) {
+    if (id > 1) await s.model.act({ type: "resume" });
+    s.block();
+    s.model.act({ type: "confirm", blockId: id });
+    await s.model.save();
+  }
+}
+
+test("retém as últimas 12 confirmações terminais e recupera uma cópia antiga sem duplicar o histórico", async () => {
+  const s = setup();
+  let oldest: ReturnType<typeof queued>[number] | undefined;
+  s.storage.afterWrite = key => {
+    if (key === queueKey) oldest ??= queued(s.storage)[0];
+  };
+  await saveConfirmedBlocks(s, 15);
+  const saved = s.model.getSnapshot();
+  assert.equal(saved.pending, 0);
+  assert.equal(saved.daily?.confirmedBlocks, 15);
+  assert.equal(saved.confirmations.length, 12);
+  assert.deepEqual(saved.confirmations.map(({ id }) => id), saved.session?.blocks.slice(-12).map(block => block.blockId));
+  assert.ok(saved.confirmations.every(({ state }) => state === "saved"));
+  assert.ok(oldest);
+  const oldestId = oldest.block.blockId;
+
+  // Outra montagem pode voltar a observar uma cópia protegida já gravada.
+  s.storage.setItem(queueKey, JSON.stringify({ version: 1, confirmations: [oldest] }));
+  s.model.refresh();
+  assert.deepEqual(s.model.getSnapshot().confirmations.find(({ id }) => id === oldestId),
+    { id: oldestId, state: "cleanup-pending" });
+  await retryFocusConfirmations(s.model);
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.storage.activityWrites, 15);
+  assert.equal(s.model.getSnapshot().confirmations.length, 12);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 15);
+  await s.model.dispose();
+});
+
+test("pendências protegidas acima do limite e uma entrada em risco sobrevivem ao encerramento e ao retry", async () => {
+  const s = setup();
+  s.storage.beforeWrite = (key, value) => {
+    if (key === ACTIVITY_STORAGE_KEY || (key === queueKey && JSON.parse(value).confirmations.length === 14)) {
+      throw new Error("quota");
+    }
+  };
+  await saveConfirmedBlocks(s, 14);
+  await s.model.end();
+  const ended = s.model.getSnapshot();
+  assert.equal(ended.session?.status, "ended");
+  assert.equal(ended.session.blocks.length, 0);
+  assert.equal(ended.pending, 14);
+  assert.equal(ended.confirmations.filter(({ state }) => state === "protected").length, 13);
+  assert.equal(ended.confirmations.filter(({ state }) => state === "at-risk").length, 1);
+  assert.equal(queued(s.storage).length, 13);
+
+  s.storage.beforeWrite = undefined;
+  await retryFocusConfirmations(s.model);
+  await retryFocusConfirmations(s.model);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.model.getSnapshot().confirmations.length, 12);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 14);
+  assert.deepEqual(queued(s.storage), []);
+  assert.equal(s.storage.activityWrites, 14);
+  await s.model.dispose();
+});
+
+test("limpeza pendente continua visível quando a fila fica ilegível com a retenção cheia", async () => {
+  const s = setup();
+  await saveConfirmedBlocks(s, 12);
+  s.storage.beforeWrite = (key, value) => {
+    if (key === queueKey && JSON.parse(value).confirmations.length === 0) throw new Error("limpeza");
+  };
+  await s.model.act({ type: "resume" });
+  s.block();
+  s.model.act({ type: "confirm", blockId: 13 });
+  await s.model.save();
+  const rawQueue = s.storage.getItem(queueKey);
+  assert.ok(rawQueue);
+  s.storage.beforeWrite = undefined;
+  s.storage.setItem(queueKey, "{");
+  s.model.refresh();
+  assert.equal(s.model.getSnapshot().queueIssue, "invalid-json");
+  assert.equal(s.model.getSnapshot().confirmations.filter(({ state }) => state === "saved").length, 12);
+  assert.equal(s.model.getSnapshot().confirmations.filter(({ state }) => state === "cleanup-pending").length, 1);
+  assert.equal(s.model.getSnapshot().pending, 1);
+
+  s.storage.setItem(queueKey, rawQueue);
+  await retryFocusConfirmations(s.model);
+  assert.equal(s.model.getSnapshot().confirmations.length, 12);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.equal(s.storage.activityWrites, 13);
+  assert.deepEqual(queued(s.storage), []);
+  await s.model.dispose();
+});
+
+test("confirmação de limpeza pelo escritor permite aplicar o limite mesmo se a releitura de apresentação falhar", async () => {
+  const s = setup();
+  await saveConfirmedBlocks(s, 12);
+  let cleanupReads = 0;
+  s.storage.afterWrite = key => {
+    if (key === queueKey && queued(s.storage).length === 0) cleanupReads = 2;
+  };
+  const getItem = s.storage.getItem.bind(s.storage);
+  s.storage.getItem = key => {
+    if (key === queueKey && cleanupReads > 0 && --cleanupReads === 0) throw new Error("leitura");
+    return getItem(key);
+  };
+  const failedReads: number[] = [];
+  s.model.subscribe(() => {
+    const { queueIssue, confirmations } = s.model.getSnapshot();
+    if (queueIssue === "read-failed") failedReads.push(confirmations.length);
+  });
+  await s.model.act({ type: "resume" });
+  s.block();
+  s.model.act({ type: "confirm", blockId: 13 });
+  await s.model.save();
+  assert.deepEqual(failedReads, [12, 12]);
+  assert.equal(s.model.getSnapshot().daily?.confirmedBlocks, 13);
+  assert.equal(s.model.getSnapshot().pending, 0);
+  assert.deepEqual(queued(s.storage), []);
+  await s.model.dispose();
+});
+
+test("save com falha após descarte ainda aguarda a proteção já solicitada para outro bloco", async () => {
+  const s = setup();
+  const entered = deferred();
+  const firstWrite = deferred();
+  const secondStage = deferred();
+  const model = createFocusController({ storage: s.storage, coordinator: s.locks, control: s.control,
+    clock: s.clock, async persist() {
+      entered.resolve();
+      await firstWrite.promise;
+      throw new Error("quota");
+    } });
+  await model.start();
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  model.act({ type: "confirm", blockId: 1 });
+  const saving = model.save();
+  await entered.promise;
+  await model.act({ type: "resume" });
+  for (let i = 0; i < 10; i++) { s.advance(30_000); model.tick(); }
+  s.locks.gate = secondStage.promise;
+  model.act({ type: "confirm", blockId: 2 });
+  s.locks.gate = undefined;
+  await model.dispose();
+  firstWrite.resolve();
+
+  const settledEarly = await Promise.race([
+    saving.then(() => true),
+    new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+  ]);
+  secondStage.resolve();
+  await saving;
+  assert.equal(settledEarly, false);
+  assert.deepEqual(queued(s.storage).map(entry => entry.block.id), [1, 2]);
+  assert.equal(s.storage.activityWrites, 0);
 });
