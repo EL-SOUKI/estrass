@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "Estrass | Seu espaço de estudos jurídicos",
-  description: "Organize seus estudos jurídicos e acompanhe sua jornada com o Estrass. Conheça a primeira versão demonstrativa do dashboard.",
+  description: "Organize seus estudos jurídicos e acompanhe seu tempo semanal e sua sequência de estudos com o Estrass.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

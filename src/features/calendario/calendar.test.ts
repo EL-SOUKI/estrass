@@ -18,6 +18,7 @@ const sourcePath = "./calendar-source.ts";
 const projectionPath = "./calendar-projection.ts";
 const dashboardPath = "../dashboard/dashboard-projection.ts";
 const dashboardSourcePath = "../dashboard/dashboard-source.ts";
+const dashboardPresentationPath = "../dashboard/dashboard-presentation.ts";
 const activityPath = "../estudos/activity-store.ts";
 const motorPath = "../estudos/focus-session.ts";
 const streakPath = "../streak/calculate-streak.ts";
@@ -27,6 +28,7 @@ const { readCalendar, connectCalendarSource, isCalendarStorageChange, createBrow
 const { createCalendarProjection }: typeof import("./calendar-projection") = await import(projectionPath);
 const { projectDashboard }: typeof import("../dashboard/dashboard-projection") = await import(dashboardPath);
 const { connectDashboardSource }: typeof import("../dashboard/dashboard-source") = await import(dashboardSourcePath);
+const { presentDashboard }: typeof import("../dashboard/dashboard-presentation") = await import(dashboardPresentationPath);
 const { appendActivities, readActivities, recoverPendingConfirmation, ACTIVITY_STORAGE_KEY, ACTIVITY_STORAGE_V2_KEY, ACTIVITY_LOCK_NAME }: typeof import("../estudos/activity-store") = await import(activityPath);
 const { createFocusSession, transitionFocusSession }: typeof import("../estudos/focus-session") = await import(motorPath);
 const { calculateStreak }: typeof import("../streak/calculate-streak") = await import(streakPath);
@@ -839,6 +841,29 @@ test("fonte do dashboard descarta eventos e relógio, inclusive em descarte repe
   source.tick(NOW + 15_000);
   assert.equal(getItem.mock.callCount(), 0);
   assert.equal(source.snapshots.length, 1);
+});
+
+test("a apresentação mantém o tempo e a jornada durante uma falha nos descansos", async t => {
+  const storage = new Storage();
+  assert.ok((await appendActivities(storage, [session(), session("2026-11-04T13:00:00Z")], new Locks())).ok);
+  const source = dashboardBrowser(storage);
+  t.after(source.stop);
+
+  const initial = presentDashboard(source.current());
+  assert.deepEqual([initial.weeklyTime.value, initial.weeklyTime.unit], ["10", "min"]);
+  assert.deepEqual([initial.streak.value, initial.streak.unit], ["1", "dia"]);
+
+  storage.failRead = REST_STORAGE_KEY;
+  source.storageEvent(REST_STORAGE_KEY);
+  const duringFailure = presentDashboard(source.current());
+  assert.deepEqual(duringFailure.weeklyTime, initial.weeklyTime);
+  assert.deepEqual(duringFailure.journey, initial.journey);
+  assert.equal(duringFailure.streak.value, "—");
+  assert.match(duringFailure.streak.description, /sequência indisponível.*descansos/i);
+
+  storage.failRead = undefined;
+  source.storageEvent(REST_STORAGE_KEY);
+  assert.deepEqual(presentDashboard(source.current()), initial);
 });
 
 test("fonte do dashboard acompanha a virada da semana em São Paulo e a regressão de data", async () => {

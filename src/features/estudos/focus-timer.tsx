@@ -126,7 +126,7 @@ export function FocusTimer() {
       <section className="mt-6 max-w-3xl text-xs leading-6 text-stone-600" aria-label="Como funciona">
         <p>Mantenha esta página visível durante o foco. Ao trocar de aba, o foco é pausado; lacunas longas, mudanças de data e regressões do relógio também exigem retomada. A confirmação tem prazo de 60 segundos e nunca é automática.</p>
         <p className="mt-2">Ao sair ou atualizar, você pode perder o progresso parcial e as confirmações que ainda estão só na memória. Confirmações protegidas podem ser recuperadas ao abrir Estudos. Sessões em andamento são encerradas ao sair. Uma aba pausada mantém o controle até encerrar a sessão; abas congeladas podem reter esse controle.</p>
-        <p className="mt-2">O controle exige Web Locks em contexto seguro e protege apenas instâncias cooperantes da mesma origem e partição do navegador. Não há sincronização entre dispositivos ou perfis. O calendário manual e o dashboard permanecem independentes.</p>
+        <p className="mt-2">O controle exige Web Locks em contexto seguro e protege apenas instâncias cooperantes da mesma origem e partição do navegador. Não há sincronização entre dispositivos ou perfis. Os blocos confirmados e salvos alimentam o dashboard e o calendário.</p>
       </section>
     </div>
   );

@@ -155,7 +155,7 @@ export function StudyCalendar() {
         <h2 id="monthly-summary-title" className="mb-4 text-base font-semibold">Resumo de {monthFormat.format(monthDate)}</h2>
         {historyComplete ? <div className="grid gap-4 sm:grid-cols-3">{dayCategories.filter(item => item.value === "estudou" || item.value === "descanso" || item.value === "andamento").map(item => <article className="summary-card" key={item.value}><h3 className="text-sm font-medium">{item.symbol} {item.label}</h3><p className="mt-3 text-3xl font-semibold">{summary[item.value]} <span className="text-sm font-normal text-stone-600">dias</span></p></article>)}</div>
           : <p className="text-sm text-stone-600">Resumo indisponível até que o histórico possa ser verificado por completo.</p>}
-        <p className="mt-4 text-xs leading-6 text-stone-600">Procrastinação depende de compromissos explícitos de estudo, ainda não disponíveis. Dias vazios não recebem essa classificação. Vários descansos podem ser planejados, mas apenas um por semana ISO pode preservar a sequência, sem aumentá-la. O dashboard e o motor de streak não foram alterados.</p>
+        <p className="mt-4 text-xs leading-6 text-stone-600">Procrastinação depende de compromissos explícitos de estudo, ainda não disponíveis. Dias vazios não recebem essa classificação. Vários descansos podem ser planejados, mas apenas um por semana ISO pode preservar a sequência, sem aumentá-la.</p>
       </section>
     </div>
   );

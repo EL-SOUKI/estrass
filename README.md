@@ -1,6 +1,6 @@
 # Estrass
 
-Espaço de estudos jurídicos com cronômetro de foco, meta diária e calendário de evidências de estudo e descansos planejados. A página inicial apresenta um dashboard demonstrativo.
+Espaço de estudos jurídicos com cronômetro de foco, meta diária e calendário de evidências de estudo e descansos planejados. A página inicial exibe o tempo semanal de estudo e a sequência atual com os registros deste navegador.
 
 ## Instalação e desenvolvimento
 
